@@ -455,6 +455,6 @@ Macro fields alone cannot restore the kinetic state. `LBE perturbations restored
 | 宏观或外层残差不达标 / Convergence limit reached | 区分宏观平衡残差与分布变化，检查离散和耦合，然后再调整迭代上限；不要用关闭报错代替收敛 / Separate macro balance from distribution change, check discretization and coupling, then revisit iteration limits; suppressing errors does not establish convergence |
 | 并行正常但重构不能续算 / Reconstructed case cannot restart | 核对时间、所有分布字段与 LBE 参考态，避免只重构 `U/T/p` / Check the time, complete distribution fields and LBE reference state; do not reconstruct only `U/T/p` |
 
-进一步阅读：[接口参考](INTERFACES.md)、[代码导读](CODE_GUIDE.md)。报告问题时附上包版本、`WM_OPTIONS`、碰撞及宏观配置、首条错误及最小复现输入。
+进一步阅读：[接口参考](docs/INTERFACES.md)、[代码导读](docs/CODE_GUIDE.md)。报告问题时附上包版本、`WM_OPTIONS`、碰撞及宏观配置、首条错误及最小复现输入。
 
-Further reading: [Interface reference](INTERFACES.md), [Code guide](CODE_GUIDE.md). When reporting an issue, include the package version, `WM_OPTIONS`, collision and macro configuration, the first error and the smallest input that reproduces it.
+Further reading: [Interface reference](docs/INTERFACES.md), [Code guide](docs/CODE_GUIDE.md). When reporting an issue, include the package version, `WM_OPTIONS`, collision and macro configuration, the first error and the smallest input that reproduces it.

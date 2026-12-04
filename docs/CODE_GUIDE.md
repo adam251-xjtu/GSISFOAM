@@ -1,87 +1,157 @@
-# Code Guide
+# GSISOpenFOAM 代码导读
 
-## Reading Order
+**GSISOpenFOAM Code Guide · 中文 / English**
 
-Start at `applications/GSISFoam/GSISFoam.C`. The driver owns the OpenFOAM
-fields; the kinetic and macro objects reference those fields. The included
-`.H` fragments inside `main()` are parts of the driver, not independent
-translation units.
+本文面向希望阅读、调试或扩展 GSISOpenFOAM 源码的开发者，系统介绍其「**动理学求解模块 $\leftrightarrow$ HoT + `kineticSolverBase` 通用桥梁 $\leftrightarrow$ 宏观连续求解模块**」的积木式软件架构、核心物理不变量以及新增模块的二次开发流程。
 
-| File or directory | Responsibility |
+This guide is intended for developers who want to read, debug, or extend GSISOpenFOAM. It documents the building-block architecture (**Kinetic Blocks $\leftrightarrow$ HoT + `kineticSolverBase` Bridge $\leftrightarrow$ Macroscopic Blocks**), the numerical invariants that must be preserved, and the step-by-step workflow for plugging in new components.
+
+| 中文 | English |
 | --- | --- |
-| `createFields.H` | Create conserved/primitive fields, kinetic boundary moments, stresses and heat fluxes |
-| `createControls.H` | Read and constrain the public coupling and density-solver controls |
-| `kinetic/kineticSolverFactory.H` | Construct the selected DVM or LBE object |
-| `kinetic/kineticSolverBase.H` | Shared field references and kinetic/macro flux contract |
-| `kinetic/dvmKineticSolver.H` | Full distribution, molecular transport, moment extraction and conservative feedback |
-| `kinetic/lbeKineticSolver.H` | Perturbation distribution, fixed reference state and linearized collisions |
-| `kinetic/discreteBoltzmannCollision.H` | Both full collision kernels and the five-invariant collision correction |
-| `kinetic/dvmFft.H` | FFTW buffer and reusable transform-plan ownership |
-| `constructHoT.H` | Form kinetic departures from the current constitutive approximation |
-| `macroEquations.H` and `macro/` | Density macro equations, fluxes and iterative response |
-| `projectMicroState.H` | Transfer the macro update back to the kinetic representation |
-| `convergenceCheck.H` and `macroBalanceResidual.H` | Update norms and conservation-equation residuals |
-| `src/GSISKineticBoundaryConditions/` | Distribution, moment, wall-scattering and periodic boundary implementations |
+| [1. 源码阅读顺序与模块地图](#reading-order) | [1. Reading Order & Module Map](#reading-order) |
+| [2. 外层与内层 GSIS 耦合流程](#coupling-sequence) | [2. Outer & Inner GSIS Coupling Sequence](#coupling-sequence) |
+| [3. 分布函数、松弛与全碰撞算子契约](#distribution-collision) | [3. Distribution, Relaxation & Full-Collision Contracts](#distribution-collision) |
+| [4. 密度基宏观方程与边界通量无重复计数契约](#macro-boundary) | [4. Density Macro Equations & Boundary-Flux Contract](#macro-boundary) |
+| [5. 积木式二次开发指南](#extension-cookbook) | [5. Building-Block Extension Cookbook](#extension-cookbook) |
+| [6. 编译顺序与目录归属](#build-ownership) | [6. Build Order & Ownership](#build-ownership) |
 
-## Coupling Sequence
+---
 
-Each outer GSIS iteration advances the distribution, extracts kinetic
-moments, updates kinetic boundary data and constructs higher-order terms
-(HoTs). The macro inner loop freezes the HoTs but recomputes the constitutive
-stress and heat flux from the evolving macro fields. Macro feedback then
-updates the distribution, and the outer residual is evaluated.
+<a id="reading-order"></a>
+## 1. 源码阅读顺序与模块地图 / Reading Order & Module Map
 
-Do not move moment extraction across the HoT construction or reuse a wall
-increment from an earlier kinetic state. Physical-time history is allocated
-before the coupling loop; macro correctors must not advance physical time.
-The steady driver instead relies on the selected steady time-discretization
-scheme and the macro iteration response.
+建议从顶层驱动程序 `applications/GSISFoam/GSISFoam.C` 开始阅读。驱动程序持有全部宏观 OpenFOAM 场（`rho`, `U`, `T`, `p`, `rhoE`, `mu`, `kappa`, `sigmaKinetic`, `qKinetic`, `HoTSigma`, `HoTq` 及动理学边界矩场）；动理学与宏观对象仅通过非拥有引用读写这些场。`main()` 中 `#include` 的 `.H` 文件属于驱动程序的逻辑分段，而非独立编译单元。
 
-## Distribution and Collision Contracts
+Start at `applications/GSISFoam/GSISFoam.C`. The driver owns all macroscopic OpenFOAM fields; kinetic and macroscopic objects operate on those fields through non-owning references. The `.H` fragments included inside `main()` are structural driver stages rather than standalone translation units.
 
-DVM stores one mass-distribution field `f_<index>` per velocity. Its density
-is the velocity-quadrature sum of the distribution; momentum and energy use
-the same weights. LBE stores `lbe_g_<index>` and a fixed reference `M0`.
-Its collision operator is the derivative of the full discrete collision
-kernel at `M0`, excluding the quadratic perturbation term.
+```text
+GSISFoam.C (Driver & HoT Coupling Bridge)
+ ├── Kinetic Building Blocks (polymorphic via kineticSolverBase)
+ │    ├── dvmKineticSolver.H       (Nonlinear f_0..f_{Nv-1}, active-set 5-moment projection)
+ │    ├── lbeKineticSolver.H       (Linearized lbe_g_0.., persistent M0, cached L(g))
+ │    └── discreteBoltzmannCollision.H + dvmFft.H
+ │         ├── relaxation: BGK | Shakhov | ESBGK (implicit FV diagonal)
+ │         ├── fastSpectral (FFTW3 Carleman convolution + 5-invariant fix)
+ │         └── tcheremissine (momentum-grouped pairs + LBE CSR Jacobian)
+ ├── HoT & Moment Bridge
+ │    ├── constructHoT.H           (H_sigma = sigma_kin - sigma_NSF, H_q = q_kin - q_NSF)
+ │    ├── projectMicroState.H      (Macro -> Micro conservative feedback)
+ │    └── convergenceCheck.H / macroBalanceResidual.H
+ ├── Macroscopic Building Blocks (macro/)
+ │    ├── roeMacroFluxScheme.H     (Entropy-fixed Roe Riemann flux)
+ │    ├── densityLuSgsIteration.H  (Matrix-free coupled LU-SGS sweeps)
+ │    ├── densityBasedMacroEquations.H / implicitMacroCorrection.H / ffdMacroIteration.H
+ │    └── updateDensityMacroFlux.H / macroWallLayer.H
+ └── Runtime Boundary Library (src/GSISKineticBoundaryConditions/)
+      ├── gsisDVMDistributionFvPatchScalarField.{H,C}
+      ├── gsisKineticValueFvPatchFields.{H,C}
+      ├── gsisDVMPeriodicFvPatchScalarField.{H,C}
+      ├── dvmBoundaryCache.{H,C}   (Mesh-scoped outgoing/incoming flux cache)
+      └── cllDiscreteOperator.H / cllScattering.H / velocityReflection.H
+```
 
-The direct projection kernel groups velocity pairs by total momentum and
-projects scattered states onto energy-compatible pairs. The spectral kernel
-computes gain and loss through Fourier convolution. Its optional five-moment
-correction removes the discrete mass, momentum and energy production.
-Keep Fourier ordering, padding and normalization consistent with `dvmFft.H`.
+| 文件或目录 / File or Directory | 核心职责 / Responsibility |
+| --- | --- |
+| `applications/GSISFoam/GSISFoam.C` | 顶层时间循环与外层/内层 GSIS 耦合主控流程 |
+| `createFields.H`, `createControls.H` | 创建全部宏观场与诊断场；读取并正表校验字典控制项 |
+| `kinetic/kineticSolverFactory.H` | 根据 `kineticSolver.type` 工厂构造 `DVM` 或 `LBE` 实例 |
+| `kinetic/kineticSolverBase.H` | 定义窄虚接口（`advance`、`extractMoments`、`projectFromMacro`、`correctMacroConvectiveFluxes` 等） |
+| `kinetic/dvmKineticSolver.H` | 非线性全分布输运、松弛/全碰撞推进、矩提取与主动集五矩保守投影 |
+| `kinetic/lbeKineticSolver.H` | 线性化扰动分布、固定参考态 $M_0$、线性松弛与缓存全碰撞推进 |
+| `kinetic/discreteBoltzmannCollision.H` | 共享 `fastSpectral`、`tcheremissine` 与五不变量守恒修正 `correctCollisionMoments()` |
+| `kinetic/dvmFft.H` | 双精度 FFTW3 缓冲与可复用变换计划管理 |
+| `constructHoT.H` | 计算高阶本构修正项 `HoTSigma` 与 `HoTq` |
+| `macroEquations.H` 与 `macro/` | 守恒密度基宏观方程、Roe 通量及 4 种可插拔宏观迭代器 |
+| `projectMicroState.H` | 将宏观目标态保守反馈至微观分布函数 |
+| `convergenceCheck.H`, `macroBalanceResidual.H` | 外层宏观/微观残差与未松弛宏观守恒平衡残差检查 |
+| `src/GSISKineticBoundaryConditions/` | 分布边界、宏观矩驱动边界、周期速度映射、漫反射/镜面/CLL 散射核及正表校验 |
 
-Collision sources are evaluated explicitly. DVM's optional positivity repair
-and the conservative macro feedback use a separate active-set moment
-projection. These operations must not be conflated with the collision
-quadrature itself. The finite velocity domain can make prescribed moments
-unrealizable; the projection fails explicitly in that situation.
+---
 
-The LBE reference state is persistent. Any change to the reference or velocity
-grid also requires rebuilding its equilibrium responses and collision caches.
-Saved DVM distributions and LBE perturbations are distinct restart formats.
+<a id="coupling-sequence"></a>
+## 2. 外层与内层 GSIS 耦合流程 / Outer & Inner GSIS Coupling Sequence
 
-## Density Equations and Boundaries
+每个外层耦合步（`gsisIter`）严格按照以下顺序执行：
 
-Macro state increments are based on mass, momentum and total energy.
-Pressure is recovered from `p = rho*R*T`. The stress convention is
-`sigmaNSF = -2*mu*dev(symm(grad(U)))`, with heat flux `qNSF = -kappa*grad(T)`.
-Preserve these signs in both the macro equations and the residual calculation.
+Each outer coupling iteration (`gsisIter`) executes in the following fixed order:
 
-At kinetic boundaries, the molecular mass, momentum and energy fluxes replace
-the corresponding macro boundary fluxes. The convective-flux helper removes
-the stress and heat contributions that the macro equations already add
-separately; omitting that subtraction double-counts diffusive transport.
+1. **动理学推进** `kineticSolverPtr->advance()`：执行**一次**碰撞算子评估（隐式松弛或显式全碰撞）以及全部 $N_v$ 个离散速度的隐式有限体积对流输运。
+2. **矩提取与边界同步** `extractMoments()` + `updateKineticBoundaryFields()`：用同一套速度求积权重计算 $(\rho, \mathbf{u}, T, \rho E, \boldsymbol{\sigma}_{\mathrm{kin}}, \mathbf{q}_{\mathrm{kin}})$ 并更新壁面/远场动理学矩场。
+3. **构造 HoT 桥梁** `constructHoT.H`：计算 $\mathbf{H}_\sigma = \boldsymbol{\sigma}_{\mathrm{kin}} - \boldsymbol{\sigma}_{\mathrm{NSF}}|_{\mathrm{kin}}$ 与 $\mathbf{H}_q = \mathbf{q}_{\mathrm{kin}} - \mathbf{q}_{\mathrm{NSF}}|_{\mathrm{kin}}$（可乘 `alphaHoT`）。
+4. **冻结宏观边界基准** `beginMacroBoundaryUpdate()`：快照当前动理学分子边界通量基准。
+5. **宏观内循环** `macroEquations.H`（最多 `macroMaxIter` 步）：保持 $(\mathbf{H}_\sigma, \mathbf{H}_q)$ 不变，但每步用演化中的宏观场重新计算对流通量 $\mathbf{F}_c(\mathbf{W})$ 与 $\boldsymbol{\sigma}_{\mathrm{NSF}}, \mathbf{q}_{\mathrm{NSF}}$，直至 `macroBalanceResidual.H` 满足 `macroTolerance`。
+6. **保守反馈** `projectMicroState.H` → `projectFromMacro()`：将目标宏观状态 $\mathbf{W}^{\mathrm{target}}$ 投影回 $f_j$（`DVM`）或 $g_j$（`LBE`）。
+7. **外层收敛判定** `convergenceCheck.H`：同时检查宏观迭代变化量、宏观守恒残差与分布变化量。
 
-The DVM boundary cache is shared by all velocity fields on a mesh. After a
-distribution update, synchronize or update the cache before evaluating wall
-fluxes. Periodic velocity maps and diffuse/specular/CLL scattering rely on
-the same velocity ordering as the distribution fields.
+> **关键不变量 / Critical Invariants**：
+> - 切勿将 `extractMoments()` 移过 `constructHoT.H`，也切勿跨动理学步复用旧的壁面通量增量。
+> - 物理时间历史（`oldTime()`）在进入耦合循环前分配完毕；宏观内循环只求解合成方程，**不得推进物理时间**。
 
-## Build Ownership
+---
 
-The boundary library is built before the solver. Each target has its own
-`Make/files` and `Make/options`. `etc/environment` assigns a package-local
-binary/library prefix and locates FFTW; no sibling source tree is needed.
-The English comments beside the numerical kernels describe the invariants
-that must be preserved when modifying the current implementation.
+<a id="distribution-collision"></a>
+## 3. 分布函数、松弛与全碰撞算子契约 / Distribution, Relaxation & Full-Collision Contracts
+
+- **存储与矩一致**：`DVM` 为每个离散速度维护一个质量分布场 `f_<dv>`，`LBE` 维护扰动场 `lbe_g_<dv>` 与持久参考态 `M0`。二者私有继承同一 `discreteBoltzmannCollision` 基类，确保速度排序 `xi_` 与求积权重 `weights_` 完全一致。
+- **隐式松弛模型（`BGK` / `Shakhov` / `ESBGK`）**：
+  - `DVM` 在 `advance()` 中将碰撞损失频率以 `fvm::Sp(1.0/tau, f_[dv])` 隐式装入有限体积对角项（`ESBGK` 使用 $\tau = \mu/(p\,\mathrm{Pr})$ 并在各向异性协方差矩阵 $\mathbf{A}$ 失正定时逐单元安全回退至 `BGK`），因此无需显式碰撞时间步限制，可直接运行于 `steady` 模式。
+  - `LBE` 在参考态 $M_0$ 处构造完全一致的线性化 Fr\'echet 导数（含 `Shakhov` 热流项与 `ESBGK` 应力项）。
+- **全碰撞核（`fastSpectral` / `tcheremissine`）**：
+  - `fastSpectral` 通过 `dvmFft.H` 的可复用 FFTW3 计划计算增益-损失谱卷积，并可选调用 `correctCollisionMoments()`（5×5 主元消去 `solveMomentSystem5`）消除有限网格上的离散质量、动量与能量生成误差。修改谱网格时须保持傅里叶排序、零填充与归一化与 `dvmFft.H` 一致。
+  - `tcheremissine` 按总动量对速度对分组并投影到能量兼容速度对，天然满足离散五不变量守恒与 $Q(M,M)=0$；在 `LBE` 中启动时可装配精确 CSR 雅可比矩阵，大幅加速单步评估。
+- **碰撞修正 vs. 宏观反馈投影**：
+  - `correctCollisionMoments()` 作用于有符号的碰撞源项 $Q_j$，不施加正性约束；
+  - `projectCellMoments()` 作用于 `DVM` 分布函数 $f_j \ge f_{\min}$，采用带缩放中心基的加权最小二乘主动集投影（active-set five-moment projection）；若目标矩落出有限速度盒可实现锥，会显式报错而非破坏守恒性。
+- **`LBE` 参考态持久性**：修改参考态（`p0`, `U0`, `T0`）或速度网格后，必须重建参考平衡响应与线性化缓存；`DVM`（`f_*`）与 `LBE`（`lbe_g_*` + `uniform/LBEReferenceState`）续算格式互相独立。
+
+---
+
+<a id="macro-boundary"></a>
+## 4. 密度基宏观方程与边界通量无重复计数契约 / Density Macro Equations & Boundary-Flux Contract
+
+- **宏观变量与本构符号约定**：
+  - 守恒增量为质量、动量与总能 $(\rho, \rho\mathbf{u}, \rho E)$，压力由 $p = \rho R T$ 恢复。
+  - NSF 应力与热流符号约定为：
+    ```cpp
+    sigmaNSF = -2.0 * mu * dev(symm(grad(U)));
+    qNSF     = -kappa * grad(T);
+    ```
+  - 宏观方程装配与 `macroBalanceResidual.H` 残差评估必须严格保持同一符号约定。
+- **分子边界通量无重复计数（`correctMacroConvectiveFluxes()`）**：
+  - 在动理学边界上，分子质量、动量、能量通量 $(\Phi_\rho, \boldsymbol{\Phi}_m, \Phi_E)$ 替代宏观边界面通量。
+  - 由于 `densityBasedMacroEquations.H` 会在包含边界面在内的所有面上统一累加 $\nabla\cdot\boldsymbol{\sigma}_{\mathrm{tot}}$ 与 $\nabla\cdot(\boldsymbol{\sigma}_{\mathrm{tot}}\cdot\mathbf{u} + \mathbf{q}_{\mathrm{tot}})$，`correctMacroConvectiveFluxes()` 在写入边界对流通量时必须减去边界面上的扩散应力与热流贡献：
+    $$F_\rho^{\mathrm{conv}} = \Phi_\rho,\quad \mathbf{F}_m^{\mathrm{conv}} = \boldsymbol{\Phi}_m - \boldsymbol{\sigma}_{\mathrm{tot}}\cdot\mathbf{S}_f,\quad F_E^{\mathrm{conv}} = \Phi_E - (\boldsymbol{\sigma}_{\mathrm{tot}}\cdot\mathbf{S}_f)\cdot\mathbf{u} - \mathbf{q}_{\mathrm{tot}}\cdot\mathbf{S}_f$$
+  - 遗漏该减法会导致边界扩散输运被重复计数。
+- **网格级边界缓存（`dvmBoundaryCache`）**：同一网格上的全部 $N_v$ 个分布场共享一个边界缓存；每次分布更新（`advance()` 或 `projectFromMacro()`）后必须先同步缓存，再计算壁面分子通量。
+
+---
+
+<a id="extension-cookbook"></a>
+## 5. 积木式二次开发指南 / Building-Block Extension Cookbook
+
+得益于窄虚接口与 HoT 解耦，扩展任意模块均只需触碰单一目录：
+
+Because kinetic and macroscopic blocks communicate strictly through `kineticSolverBase` and $(\mathbf{H}_\sigma, \mathbf{H}_q)$, extensions stay localized to a single directory:
+
+1. **新增碰撞算子 / Add a Collision Kernel**：
+   - 仅修改 `applications/GSISFoam/kinetic/discreteBoltzmannCollision.H` 与 `src/GSISKineticBoundaryConditions/gsisCheckKeywords.H` 白名单；
+   - 遵守 `xi_` 排序与 `weights_` 权重，调用或内生满足五不变量守恒，并实现 `linearizedCollision()`（及可选 `prepareLinearization()`）即可让 `DVM` 与 `LBE` 同时自动继承。
+2. **接入全新的 Boltzmann 求解器 / Plug in a New Kinetic Solver**：
+   - 继承 `kinetic/kineticSolverBase.H`，实现 `advance()`、`extractMoments()`、`projectFromMacro()`、`beginMacroBoundaryUpdate()`、`macroBoundaryFlux()`、`updateKineticBoundaryFields()`；
+   - 在 `kinetic/kineticSolverFactory.H` 中注册新类型名称——无需修改 `GSISFoam.C`、`constructHoT.H` 或 `macro/` 即可直接享受全部宏观合成加速。
+3. **新增宏观连续求解器或迭代器 / Plug in a New Macroscopic Iterator**：
+   - 在 `applications/GSISFoam/macro/` 中新增迭代器头文件，通过驱动持有的 `HoTSigma`、`HoTq` 与 `kineticSolverPtr->correctMacroConvectiveFluxes()` 读取动理学信息；
+   - 在 `createControls.H` 与 `macroEquations.H` 中注册新 `iterationMethod`，并确保与 `macroBalanceResidual.H` 使用完全一致的守恒残差口径（参考 `densityLuSgsIteration.H` 的实现模式）。
+
+---
+
+<a id="build-ownership"></a>
+## 6. 编译顺序与目录归属 / Build Order & Ownership
+
+- 根目录 `./Allwmake` 按固定顺序构建：先编译 `src/GSISKineticBoundaryConditions/` 生成动态库，再编译 `applications/GSISFoam/` 生成 `GSISFoam` 可执行文件。
+- 每个目标拥有独立的 `Make/files` 与 `Make/options`；`etc/environment` 配置包内 `platforms/$WM_OPTIONS/{bin,lib}` 路径并定位 FFTW3，不依赖外部兄弟源码目录。
+- 修改边界库头文件后须先重编边界库再重编求解器，或直接在包根目录运行 `./Allwmake`。
+
+进一步阅读：[用户手册](../README.md) · [接口参考](INTERFACES.md)
+
+Further reading: [User guide](../README.md) · [Interface reference](INTERFACES.md)
