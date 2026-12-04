@@ -1,0 +1,59 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      LBEProperties;
+}
+
+writePerturbations          false;
+profileTimings              true;
+
+// Supported collisionOperator values: relaxation | fastSpectral | tcheremissine
+collisionOperator           relaxation;
+// Supported relaxation collisionModel values: BGK | Shakhov | ESBGK
+collisionModel              Shakhov;
+
+collisionScale              28.744885;
+collisionExponent           0;
+cacheLinearizedCollision    true;
+limitPerturbations          false;
+minTemperature              1e-9;
+minDistributionFraction     1e-10;
+perturbationLimiter         0.5;
+
+fastSpectral
+{
+    angularResolution       5;
+    radialResolution        64;
+    cutoffRadius            3.456;
+    KnPrime                 20.106192982974676;
+    alpha                   0;
+    gamma                   0;
+    zeroPadding             true;
+    paddingFactor           2;
+    conservationCorrection  true;
+}
+
+tcheremissine
+{
+    angularSamples  2;
+    pairStride      1;
+    maxPairCount    5000000;
+    minimumProduct  1e-290;
+}
+
+referenceState
+{
+    useInitialAverages  false;
+    p0                  1;
+    U0                  (0 0 0);
+    T0                  1;
+}
+
+velocitySpace
+{
+    xiMin       (-4.8 -4.8 -4.8);
+    xiMax       ( 4.8  4.8  4.8);
+    nXiPerDim   8;
+}

@@ -1,0 +1,6 @@
+gsisDVMDistributionFvPatchScalarField.C
+dvmBoundaryCache.C
+gsisDVMPeriodicFvPatchScalarField.C
+gsisKineticValueFvPatchFields.C
+
+LIB = $(FOAM_USER_LIBBIN)/libGSISKineticBoundaryConditions

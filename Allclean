@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -e
+export GSIS_PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$GSIS_PROJECT_DIR/etc/environment"
+cd "$GSIS_PROJECT_DIR"
+wclean applications/GSISFoam
+wclean libso src/GSISKineticBoundaryConditions
+for product in "$FOAM_USER_APPBIN/GSISFoam" \
+    "$FOAM_USER_LIBBIN/libGSISKineticBoundaryConditions.so" \
+    "$FOAM_USER_LIBBIN/libGSISKineticBoundaryConditions.dylib"; do
+    if [ -f "$product" ]; then
+        rm "$product"
+    fi
+done

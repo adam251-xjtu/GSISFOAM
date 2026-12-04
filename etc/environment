@@ -1,0 +1,32 @@
+# Source from the package scripts after loading the OpenFOAM environment.
+: "${WM_PROJECT_DIR:?Load the OpenFOAM v2506 etc/bashrc first}"
+: "${WM_OPTIONS:?Load the OpenFOAM v2506 etc/bashrc first}"
+: "${GSIS_PROJECT_DIR:?Set GSIS_PROJECT_DIR to the package root}"
+command -v wmake >/dev/null 2>&1 || {
+    printf '%s\n' "wmake is not on PATH; load the OpenFOAM environment." >&2
+    return 1
+}
+
+GSIS_INSTALL_DIR="${GSIS_INSTALL_DIR:-$GSIS_PROJECT_DIR/platforms/$WM_OPTIONS}"
+# Keep project products independent of any existing user solver installation.
+export FOAM_USER_APPBIN="$GSIS_INSTALL_DIR/bin"
+export FOAM_USER_LIBBIN="$GSIS_INSTALL_DIR/lib"
+export PATH="$FOAM_USER_APPBIN:$PATH"
+export LD_LIBRARY_PATH="$FOAM_USER_LIBBIN:${LD_LIBRARY_PATH:-}"
+export DYLD_LIBRARY_PATH="$FOAM_USER_LIBBIN:${DYLD_LIBRARY_PATH:-}"
+
+if [ -z "${FFTW_INC_DIR:-}" ]; then
+    for gsis_fftw_prefix in "$WM_PROJECT_DIR/env" /opt/homebrew /usr/local /usr; do
+        if [ -f "$gsis_fftw_prefix/include/fftw3.h" ]; then
+            FFTW_INC_DIR="$gsis_fftw_prefix/include"
+            if [ -f "$gsis_fftw_prefix/lib/libfftw3.dylib" ] || \
+               [ -f "$gsis_fftw_prefix/lib/libfftw3.so" ]; then
+                FFTW_LIB_DIR="${FFTW_LIB_DIR:-$gsis_fftw_prefix/lib}"
+            fi
+            break
+        fi
+    done
+fi
+# Header availability is a build-time requirement, checked by Allwmake.
+export FFTW_INC_DIR FFTW_LIB_DIR
+unset gsis_fftw_prefix

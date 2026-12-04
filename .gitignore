@@ -1,0 +1,9 @@
+platforms/
+lnInclude/
+Make/*/
+*.foam
+*.o
+*.dep
+*.pyc
+__pycache__/
+.DS_Store

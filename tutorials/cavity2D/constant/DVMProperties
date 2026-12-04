@@ -1,0 +1,56 @@
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      DVMProperties;
+}
+
+writeDistributions              false;
+batchEquilibrium                true;
+profileTimings                  true;
+
+// Supported collisionOperator values: relaxation | fastSpectral | tcheremissine
+collisionOperator               relaxation;
+// Supported relaxation collisionModel values: BGK | Shakhov | ESBGK
+collisionModel                  Shakhov;
+boundCollisionEquilibrium       true;
+conservativeCollisionCorrection true;
+
+// Full-collision calibration (used when collisionOperator is fastSpectral/tcheremissine)
+collisionScale                  28.744885;
+collisionExponent               0;
+collisionPositivityCorrection   true;
+minTemperature                  1e-9;
+minDistribution                 0;
+conservativeProjectionCorrection true;
+projectionSafetyFactor          0.95;
+projectionMomentTolerance       1e-10;
+
+fastSpectral
+{
+    angularResolution       5;
+    radialResolution        64;
+    cutoffRadius            3.456;
+    KnPrime                 20.106192982974676;
+    alpha                   0;
+    gamma                   0;
+    zeroPadding             true;
+    paddingFactor           2;
+    conservationCorrection  true;
+}
+
+tcheremissine
+{
+    angularSamples  2;
+    pairStride      1;
+    maxPairCount    5000000;
+    minimumProduct  1e-290;
+}
+
+velocitySpace
+{
+    xiMin       (-4.8 -4.8 -4.8);
+    xiMax       ( 4.8  4.8  4.8);
+    nXiPerDim   8;
+}

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -e
+export GSIS_PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$GSIS_PROJECT_DIR/etc/environment"
+set -u
+if [ -z "${FFTW_INC_DIR:-}" ] || [ ! -f "$FFTW_INC_DIR/fftw3.h" ]; then
+    printf '%s\n' "FFTW3 headers not found. Set FFTW_INC_DIR and FFTW_LIB_DIR." >&2
+    exit 1
+fi
+mkdir -p "$FOAM_USER_APPBIN" "$FOAM_USER_LIBBIN"
+cd "$GSIS_PROJECT_DIR"
+# Patch types must be available when the solver is linked and cases are read.
+wmake -j "${WM_NCOMPPROCS:-4}" libso src/GSISKineticBoundaryConditions
+wmake -j "${WM_NCOMPPROCS:-4}" applications/GSISFoam
+printf '\nBuilt %s\n' "$FOAM_USER_APPBIN/GSISFoam"

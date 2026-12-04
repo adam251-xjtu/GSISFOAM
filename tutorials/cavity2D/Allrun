@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "${0%/*}"
+
+# Restore OpenFOAM dynamic library paths if macOS SIP stripped DYLD_LIBRARY_PATH
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${DYLD_LIBRARY_PATH:-}" ] && [ -n "${WM_PROJECT_DIR:-}" ]; then
+    set +u
+    # shellcheck disable=SC1091
+    . "$WM_PROJECT_DIR/etc/bashrc" >/dev/null 2>&1 || true
+    set -u
+fi
+
+# Ensure package-local bin/lib paths are visible
+if [ -f ../../etc/environment ]; then
+    GSIS_PROJECT_DIR="$(cd ../.. && pwd)"
+    export GSIS_PROJECT_DIR
+    # shellcheck disable=SC1091
+    . ../../etc/environment
+fi
+
+blockMesh > log.blockMesh 2>&1
+GSISFoam > log.GSISFoam 2>&1
+tail -n 20 log.GSISFoam

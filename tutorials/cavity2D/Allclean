@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "${0%/*}"
+
+rm -rf constant/polyMesh postProcessing processor* log.* [0-9]*.* [1-9]*
