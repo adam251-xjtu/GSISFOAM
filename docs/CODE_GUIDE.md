@@ -40,7 +40,7 @@ GSISFoam.C (Driver & HoT Coupling Bridge)
  ├── Macroscopic Building Blocks (macro/)
  │    ├── roeMacroFluxScheme.H     (Entropy-fixed Roe Riemann flux)
  │    ├── densityLuSgsIteration.H  (Matrix-free coupled LU-SGS sweeps)
- │    ├── densityBasedMacroEquations.H / implicitMacroCorrection.H / ffdMacroIteration.H
+ │    ├── densityBasedMacroEquations.H / implicitMacroCorrection.H
  │    └── updateDensityMacroFlux.H / macroWallLayer.H
  └── Runtime Boundary Library (src/GSISKineticBoundaryConditions/)
       ├── gsisDVMDistributionFvPatchScalarField.{H,C}
@@ -61,7 +61,7 @@ GSISFoam.C (Driver & HoT Coupling Bridge)
 | `kinetic/discreteBoltzmannCollision.H` | 共享 `fastSpectral`、`tcheremissine` 与五不变量守恒修正 `correctCollisionMoments()` |
 | `kinetic/dvmFft.H` | 双精度 FFTW3 缓冲与可复用变换计划管理 |
 | `constructHoT.H` | 计算高阶本构修正项 `HoTSigma` 与 `HoTq` |
-| `macroEquations.H` 与 `macro/` | 守恒密度基宏观方程、Roe 通量及 4 种可插拔宏观迭代器 |
+| `macroEquations.H` 与 `macro/` | 守恒密度基宏观方程、Roe 通量及 3 种可插拔宏观迭代器（`luSgs` / `legacy` / `implicitDefectCorrection`） |
 | `projectMicroState.H` | 将宏观目标态保守反馈至微观分布函数 |
 | `convergenceCheck.H`, `macroBalanceResidual.H` | 外层宏观/微观残差与未松弛宏观守恒平衡残差检查 |
 | `src/GSISKineticBoundaryConditions/` | 分布边界、宏观矩驱动边界、周期速度映射、漫反射/镜面/CLL 散射核及正表校验 |

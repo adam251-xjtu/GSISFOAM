@@ -28,7 +28,7 @@ GSISOpenFOAM solves the Boltzmann equation for a monatomic gas. The kinetic upda
 | 动理学方程 / Kinetic equation | `DVM`：非线性全分布 / nonlinear full distribution；`LBE`：固定参考态附近的小扰动 / perturbations about a fixed reference state | `GSISProperties`: `kineticSolver.type` |
 | 碰撞算子 / Collision operator | `relaxation`（`BGK` / `Shakhov` / `ESBGK` 隐式松弛模型）；`fastSpectral`（快速谱法）；`tcheremissine`（守恒速度对投影） | `DVMProperties` or `LBEProperties`: `collisionOperator`, `collisionModel` |
 | 宏观形式 / Macro formulation | `densityBased`，通量 / flux `Roe` | `GSISProperties`: `macroSolver`；`DensityProperties`: `densityFluxScheme` |
-| 宏观迭代 / Macro iteration | `legacy`, `luSgs`, `implicitDefectCorrection`, `ffdDefectCorrection` | `DensityProperties`: `iterationMethod` |
+| 宏观迭代 / Macro iteration | `legacy`, `luSgs`, `implicitDefectCorrection` | `DensityProperties`: `iterationMethod` |
 | 时间模式 / Run mode | `transient`, `steady` | `GSISProperties`: `GSIS.mode`；`fvSchemes`: `ddtSchemes` |
 
 两种碰撞算子都可用于 `DVM` 和 `LBE`。全碰撞源显式计算，有限体积输运隐式求解，因此仍需检查碰撞时间尺度、时间步和分辨率。当前发布包不含压力基宏观分支、粒子方法或非零体积力推进。
@@ -362,11 +362,9 @@ For a kinetic-only baseline, use transient time discretization with `macroSolve 
 | --- | --- |
 | `luSgs` | 可从第 3 节配置开始。`luSgs` 子字典有 `CFL`、`sweeps`、`relaxation`、`minDensity`、`minTemperature`，先用默认值 / Start from Section 3. Use defaults for these controls initially |
 | `legacy`, `implicitDefectCorrection` | 可作原始宏观迭代与隐式缺陷校正对照；保留 `rho/U/rhoE` 的线性求解器配置 / Reference macro iterations, with or without implicit defect correction; retain linear solver settings for `rho/U/rhoE` |
-| `ffdDefectCorrection` | 当前仅串行。均匀笛卡尔网格可用 `transport characteristic`；拉伸笛卡尔网格用 `semiLagrangian`。多面体路径需 `transportMesh polyhedral`、`semiLagrangian`、组装矩阵扩散求解器及非耦合边界 / Serial only. Use `characteristic` on uniform Cartesian meshes and `semiLagrangian` on stretched Cartesian meshes. Polyhedral mode also requires `transportMesh polyhedral`, an assembled-matrix diffusion solver and uncoupled patches |
+`solveMass`、`solveMomentum`、`solveEnergy` 通常都保留 `true`。`alphaHoT` 控制高阶项松弛，`omegaProjection` 控制反馈幅度，均为 `[0,1]`；`omegaProjection 0` 会跳过宏观求解。`macroWallLayers > 0` 只与 `luSgs` 组合且必须保留内部单元。其他高级项见 [接口参考 / Interface reference](docs/INTERFACES.md)。
 
-`solveMass`、`solveMomentum`、`solveEnergy` 通常都保留 `true`。`alphaHoT` 控制高阶项松弛，`omegaProjection` 控制反馈幅度，均为 `[0,1]`；`omegaProjection 0` 会跳过宏观求解。`macroWallLayers > 0` 只与 `luSgs` 组合且必须保留内部单元。`ffd` 和其它高级项见 [接口参考 / Interface reference](INTERFACES.md)。
-
-Normally keep `solveMass`, `solveMomentum` and `solveEnergy` all `true`. `alphaHoT` relaxes the higher-order terms and `omegaProjection` weights feedback, both in `[0,1]`; `omegaProjection 0` bypasses the macro solve. `macroWallLayers > 0` requires `luSgs` and must leave interior cells. The interface reference gives `ffd` and other advanced controls.
+Normally keep `solveMass`, `solveMomentum` and `solveEnergy` all `true`. `alphaHoT` relaxes the higher-order terms and `omegaProjection` weights feedback, both in `[0,1]`; `omegaProjection 0` bypasses the macro solve. `macroWallLayers > 0` requires `luSgs` and must leave interior cells. The interface reference gives other advanced controls.
 
 ### 5.3 判断结果 / Assess results
 
@@ -412,9 +410,9 @@ reconstructPar -case "$CASE" -latestTime \
 )
 ```
 
-不同机器的 MPI 启动器、网络和调度设置可能不同；应使用 OpenFOAM 对应的 MPI 环境。`ffdDefectCorrection` 不适用于并行启动。
+不同机器的 MPI 启动器、网络和调度设置可能不同；应使用 OpenFOAM 对应的 MPI 环境。
 
-MPI launchers, network settings and schedulers vary between systems. Use the MPI environment associated with your OpenFOAM build. Do not select `ffdDefectCorrection` for parallel execution.
+MPI launchers, network settings and schedulers vary between systems. Use the MPI environment associated with your OpenFOAM build.
 
 若在 macOS 的 Open MPI／PRRTE 环境中遇到 `MPI_Init_thread` 失败，可用 `ifconfig -l` 确认可用网卡。对已经分区的本机单节点算例，可试以下命令，将 `en0` 换成实际活动网卡；其它平台或 MPI 启动器不要照搬这些参数。
 

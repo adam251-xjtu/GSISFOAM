@@ -1,0 +1,11 @@
+FoamFile { version 2.0; format ascii; class dictionary; object DensityProperties; }
+solveMass true;
+solveMomentum true;
+solveEnergy true;
+iterationMethod implicitDefectCorrection;
+acousticImplicitCoefficient 0.5;
+bodyForce [1 -2 -2 0 0 0 0] (0 0 0);
+densityFluxScheme Roe;
+roeEntropyFixCoefficient 0.1;
+roeMinDensity 1e-20;
+roeMinTemperature 1e-12;

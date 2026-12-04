@@ -1,0 +1,45 @@
+FoamFile { version 2.0; format ascii; class dictionary; object DVMProperties; }
+writeDistributions false;
+batchEquilibrium true;
+profileTimings false;
+collisionOperator relaxation;
+// Explicit schemes require GSIS.macroSolve false and maxOuterIter 1.
+relaxationScheme implicit; // implicit | dugks | exactSplit (BGK only)
+relaxationLimitedReconstruction true;
+collisionModel Shakhov;
+collisionScale 1;
+collisionExponent 0;
+boundCollisionEquilibrium true;
+conservativeCollisionCorrection true;
+collisionPositivityCorrection true;
+minTemperature 1e-9;
+minDistribution 0;
+conservativeProjectionCorrection true;
+projectionSafetyFactor 0.95;
+projectionMomentTolerance 1e-10;
+tcheremissine { angularSamples 2; pairStride 1; minimumProduct 1e-290; }
+fastSpectral
+{
+    angularResolution 5;
+    radialResolution 128;
+    cutoffRadius 6;
+    KnPrime 1;
+    alpha 1;
+    gamma 0;
+    zeroPadding true;
+    paddingFactor 2;
+    conservationCorrection true;
+}
+velocitySpace { xiMin (-6 -6 -6); xiMax (6 6 6); nXiPerDim 9; }
+boundaries
+{
+    macroUpdate maxwellianIncrement;
+    wallPatches (movingWall fixedWalls);
+    farFieldPatches ();
+    outletPatches ();
+    wallStates
+    {
+        movingWall { U (0.2 0 0); T 1.1; }
+        fixedWalls { U (0 0 0); T 1; }
+    }
+}

@@ -142,16 +142,15 @@ collisionScale      0.01;               // fastSpectral / tcheremissine 的碰�
 
 公共开关：`solveMass`、`solveMomentum`、`solveEnergy`、`densityFluxScheme Roe`、`roeEntropyFixCoefficient`、`roeMinDensity`、`roeMinTemperature`、`bodyForce`（必须为 `(0 0 0)`，因动理学方程未含体积力输运）。
 
-支持 4 种可插拔宏观迭代积木（通过 `iterationMethod` 切换）：
+支持 3 种可插拔宏观迭代积木（通过 `iterationMethod` 切换）：
 
-Four pluggable macroscopic iteration blocks are selectable via `iterationMethod`:
+Three pluggable macroscopic iteration blocks are selectable via `iterationMethod`:
 
 | `iterationMethod` | 适用特点 / Characteristics | 专属子字典与参数 / Dedicated Controls |
 | --- | --- | --- |
 | `luSgs`（推荐 / Recommended） | 无矩阵守恒耦合下-上对称高斯-赛德尔扫描，稳态/超音速均高效 | `luSgs { CFL; sweeps; relaxation; minDensity; minTemperature; }` |
 | `legacy` | 原始显式通量缺陷修正迭代 | 使用顶层通用参数 |
 | `implicitDefectCorrection` | 分离式隐式对流-扩散-声学预处理 | `acousticImplicitCoefficient` |
-| `ffdDefectCorrection` | 快速分数阶扩散缺陷修正 | `ffd { sweeps; relaxation; tolerance; transport; transportMesh; linearSolver; diffusionIterations; diffusionCycles; responseTime; maxTraceCourant; warmStart; macroCorrectors; fixedMacroCorrectors; }` |
 
 - 可选近壁增强：`GSIS.macroWallLayers` 仅在 `iterationMethod luSgs` 时启用。
 

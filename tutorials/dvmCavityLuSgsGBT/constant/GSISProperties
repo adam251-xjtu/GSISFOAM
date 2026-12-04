@@ -1,0 +1,72 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  2506                                  |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+FoamFile
+{
+    version         2;
+    format          ascii;
+    class           dictionary;
+    object          GSISProperties;
+}
+
+GSIS
+{
+    type            GSISII;
+    mode            transient;
+    macroSolve      true;
+    maxOuterIter    150;
+    outerRequireConvergence true;
+    convergenceCheckSteps 1;
+    tolerance       1e-08;
+    macroMaxIter    1500;
+    macroTolerance  1.0000000000000001e-09;
+    macroRequireConvergence true;
+    macroReportSteps 1;
+    profileTimings  true;
+    alphaHoT        1;
+    omegaProjection 1;
+}
+
+nonlinearGSIS
+{
+    enabled         true;
+    betaMode        ecNSF;
+    betaScale       1;
+    betaMin         0;
+    betaMax         1;
+    useBetaForProjection true;
+}
+
+gasModel
+{
+    R               1;
+    Pr              0.66666666666666696;
+    TRef            1;
+    muRef           0.050000000000000003;
+    omega           0.5;
+}
+
+kineticSolver
+{
+    type            DVM;
+}
+
+projection
+{
+    type            maxwellianResidual;
+}
+
+macroSolver
+{
+    formulation     densityBased;
+    densityProperties DensityProperties;
+    pressureProperties PressureProperties;
+}
+
+
+// ************************************************************************* //

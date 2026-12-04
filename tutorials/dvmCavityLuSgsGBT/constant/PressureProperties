@@ -1,0 +1,38 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  2506                                  |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+FoamFile
+{
+    version         2;
+    format          ascii;
+    class           dictionary;
+    object          PressureProperties;
+}
+
+solveMass       true;
+
+solveMomentum   true;
+
+solveEnergy     true;
+
+iterationMethod implicitDefectCorrection;
+
+acousticImplicitCoefficient 0.5;
+
+momentumPredictor true;
+
+nPressureCorrectors 2;
+
+nPressureNonOrthogonalCorrectors 0;
+
+pressureMacroRelaxation 0.69999999999999996;
+
+bodyForce       [ 1 -2 -2 0 0 0 0 ] ( 0 0 0 );
+
+
+// ************************************************************************* //

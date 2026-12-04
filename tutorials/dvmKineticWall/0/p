@@ -1,0 +1,19 @@
+FoamFile { version 2.0; format ascii; class volScalarField; object p; }
+dimensions [1 -1 -2 0 0 0 0];
+internalField uniform 1;
+boundaryField
+{
+    movingWall
+    {
+        type gsisKineticValue;
+        field kineticBoundaryP;
+        value uniform 1;
+    }
+    fixedWalls
+    {
+        type gsisKineticValue;
+        field kineticBoundaryP;
+        value uniform 1;
+    }
+    frontAndBack { type empty; }
+}

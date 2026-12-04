@@ -147,22 +147,15 @@ gsisCheckKeywords(macroSolverDict,
 {
     "solveMass", "solveMomentum", "solveEnergy", "iterationMethod",
     "acousticImplicitCoefficient", "bodyForce", "densityFluxScheme",
-    "roeEntropyFixCoefficient", "roeMinDensity", "roeMinTemperature", "luSgs", "ffd"
+    "roeEntropyFixCoefficient", "roeMinDensity", "roeMinTemperature", "luSgs"
 });
 gsisCheckKeywords(macroSolverDict.subOrEmptyDict("luSgs"),
     {"CFL", "relaxation", "minDensity", "minTemperature", "sweeps"});
-gsisCheckKeywords(macroSolverDict.subOrEmptyDict("ffd"),
-{
-    "transportMesh", "sweeps", "relaxation", "tolerance", "maxTraceCourant",
-    "responseTime", "warmStart", "fixedMacroCorrectors", "transport",
-    "linearSolver", "diffusionIterations", "diffusionCycles", "macroCorrectors"
-});
 
 const word macroIterationMethod
 (
     macroSolverDict.lookupOrDefault<word>("iterationMethod", "legacy")
 );
-const bool ffdMacro(macroIterationMethod == "ffdDefectCorrection");
 const bool luSgsMacro(macroIterationMethod == "luSgs");
 if (macroWallLayers && densityBasedMacro && !luSgsMacro)
     FatalIOErrorInFunction(GSISDict)
@@ -170,7 +163,7 @@ if (macroWallLayers && densityBasedMacro && !luSgsMacro)
         << exit(FatalIOError);
 const bool implicitMacro
 (
-    macroIterationMethod == "implicitDefectCorrection" || ffdMacro
+    macroIterationMethod == "implicitDefectCorrection"
 );
 const scalar macroAcousticCoefficient
 (
@@ -183,8 +176,7 @@ if
 )
 {
     FatalIOErrorInFunction(macroSolverDict)
-        << "iterationMethod must be legacy, luSgs, implicitDefectCorrection or "
-        << "ffdDefectCorrection, and "
+        << "iterationMethod must be legacy, luSgs or implicitDefectCorrection, and "
         << "acousticImplicitCoefficient must be nonnegative."
         << exit(FatalIOError);
 }
@@ -193,27 +185,7 @@ autoPtr<densityLuSgsIteration> luSgsMacroPtr;
 if (luSgsMacro)
     luSgsMacroPtr.reset(new densityLuSgsIteration
         (mesh,gsisTransport,macroSolverDict.optionalSubDict("luSgs"),macroWallMask));
-autoPtr<ffdMacroIteration> ffdMacroPtr;
-if (ffdMacro)
-    ffdMacroPtr.reset
-    (
-        new ffdMacroIteration
-        (mesh,macroSolverDict.optionalSubDict("ffd"),labelList(macroWallCells))
-    );
-const bool ffdBudgetedMacro
-(
-    ffdMacro && ffdMacroPtr->macroCorrectorBudget() > 0
-);
-const label macroIterationLimit
-(
-    ffdBudgetedMacro
-  ? min(macroMaxIter, ffdMacroPtr->macroCorrectorBudget())
-  : macroMaxIter
-);
-const bool ffdFixedMacroCorrectors
-(
-    ffdBudgetedMacro && ffdMacroPtr->fixedMacroCorrectors()
-);
+const label macroIterationLimit(macroMaxIter);
 const Switch profileTimings
 (
     GSISDict.lookupOrDefault<Switch>("profileTimings", false)

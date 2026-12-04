@@ -1,0 +1,8 @@
+EXE_INC = \
+    -I../../solver/GSISFOAM \
+    -I../../solver/GSISFOAM/kinetic \
+    -I../../solver/GSISBoundaryConditions \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = -L$(FOAM_USER_LIBBIN) -lGSISBoundaryConditions -lfiniteVolume -lmeshTools -lfftw3

@@ -20,21 +20,7 @@ if (macroSolve && solveMass)
             rhoEqn, rho, transportPhi, macroAcousticDiffusivity, true
         );
     }
-    if (ffdMacro)
-    {
-        fvScalarMatrix equation(rhoEqn == -fvc::div(macroFluxPtr->massFlux()));
-        const volScalarField weight
-        (
-            IOobject("ffdUnitWeight",runTime.timeName(),mesh,
-                     IOobject::NO_READ,IOobject::NO_WRITE,false),mesh,
-            dimensionedScalar("one",dimless,1)
-        );
-        ffdMacroPtr->solve(equation,rho,U,weight,macroAcousticDiffusivity);
-    }
-    else
-    {
-        solve(rhoEqn == -fvc::div(macroFluxPtr->massFlux()));
-    }
+    solve(rhoEqn == -fvc::div(macroFluxPtr->massFlux()));
 
     rho.correctBoundaryConditions();
 
@@ -59,29 +45,13 @@ if (macroSolve && solveMomentum)
         );
         addImplicitMacroCorrection(UEqn, U, rhoPhi, diffusivity, true);
     }
-    if (ffdMacro)
-    {
-        fvVectorMatrix equation
-        (
-            UEqn == -fvc::div(macroFluxPtr->momentumFlux())
-                   -fvc::div(sigmaTotal)+bodyForce
-        );
-        const surfaceScalarField diffusivity
-        (
-            fvc::interpolate(mu)+fvc::interpolate(rho)*macroAcousticDiffusivity
-        );
-        ffdMacroPtr->solve(equation,U,U,rho,diffusivity);
-    }
-    else
-    {
-        solve
-        (
-            UEqn
-         == -fvc::div(macroFluxPtr->momentumFlux())
-            -fvc::div(sigmaTotal)
-            + bodyForce
-        );
-    }
+    solve
+    (
+        UEqn
+     == -fvc::div(macroFluxPtr->momentumFlux())
+        -fvc::div(sigmaTotal)
+        + bodyForce
+    );
 
     U.correctBoundaryConditions();
 }
@@ -133,36 +103,14 @@ if (macroSolve && solveEnergy)
             rhoEEqn, rhoE, transportPhi, diffusivity, true
         );
     }
-    if (ffdMacro)
-    {
-        fvScalarMatrix equation
-        (
-            rhoEEqn == -fvc::div(macroFluxPtr->energyFlux())
-                      -fvc::div(stressPhi)-fvc::div(heatPhi)+bodyEnergySource
-        );
-        const volScalarField weight
-        (
-            IOobject("ffdUnitWeight",runTime.timeName(),mesh,
-                     IOobject::NO_READ,IOobject::NO_WRITE,false),mesh,
-            dimensionedScalar("one",dimless,1)
-        );
-        const surfaceScalarField diffusivity
-        (
-            fvc::interpolate(kappa/(rho*Cv))+macroAcousticDiffusivity
-        );
-        ffdMacroPtr->solve(equation,rhoE,U,weight,diffusivity);
-    }
-    else
-    {
-        solve
-        (
-            rhoEEqn
-         == -fvc::div(macroFluxPtr->energyFlux())
-            -fvc::div(stressPhi)
-            -fvc::div(heatPhi)
-            + bodyEnergySource
-        );
-    }
+    solve
+    (
+        rhoEEqn
+     == -fvc::div(macroFluxPtr->energyFlux())
+        -fvc::div(stressPhi)
+        -fvc::div(heatPhi)
+        + bodyEnergySource
+    );
 
     rhoE.correctBoundaryConditions();
 

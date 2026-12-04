@@ -1,0 +1,45 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  2506                                  |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+FoamFile
+{
+    version         2;
+    format          ascii;
+    class           dictionary;
+    object          DensityProperties;
+}
+
+solveMass       true;
+
+solveMomentum   true;
+
+solveEnergy     true;
+
+iterationMethod luSgs;
+
+acousticImplicitCoefficient 0.5;
+
+bodyForce       [ 1 -2 -2 0 0 0 0 ] ( 0 0 0 );
+
+densityFluxScheme Roe;
+
+roeEntropyFixCoefficient 0.10000000000000001;
+
+roeMinDensity   9.9999999999999995e-21;
+
+roeMinTemperature 9.9999999999999998e-13;
+
+luSgs
+{
+    CFL             10;
+    relaxation      0.80000000000000004;
+    sweeps          1;
+}
+
+
+// ************************************************************************* //

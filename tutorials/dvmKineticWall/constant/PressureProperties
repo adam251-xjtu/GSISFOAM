@@ -1,0 +1,11 @@
+FoamFile { version 2.0; format ascii; class dictionary; object PressureProperties; }
+solveMass true;
+solveMomentum true;
+solveEnergy true;
+iterationMethod implicitDefectCorrection;
+acousticImplicitCoefficient 0.5;
+momentumPredictor true;
+nPressureCorrectors 2;
+nPressureNonOrthogonalCorrectors 0;
+pressureMacroRelaxation 0.7;
+bodyForce [1 -2 -2 0 0 0 0] (0 0 0);

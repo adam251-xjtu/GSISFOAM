@@ -1,0 +1,36 @@
+FoamFile { version 2.0; format ascii; class dictionary; object GSISProperties; }
+GSIS
+{
+    type GSISII;
+    mode transient;
+    macroSolve true;
+    maxOuterIter 10;
+    outerRequireConvergence true;
+    convergenceCheckSteps 1;
+    tolerance 1e-8;
+    macroMaxIter 100;
+    macroTolerance 1e-8;
+    macroRequireConvergence true;
+    macroReportSteps 10;
+    profileTimings false;
+    alphaHoT 1;
+    omegaProjection 1;
+}
+nonlinearGSIS
+{
+    enabled true;
+    betaMode ecNSF;
+    betaScale 1;
+    betaMin 0;
+    betaMax 1;
+    useBetaForProjection true;
+}
+gasModel { R 1; Pr 0.666666666666667; TRef 1; muRef 0.05; omega 0.5; }
+kineticSolver { type DVM; }
+projection { type maxwellianResidual; }
+macroSolver
+{
+    formulation densityBased;
+    densityProperties DensityProperties;
+    pressureProperties PressureProperties;
+}

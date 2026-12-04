@@ -1,0 +1,100 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  2506                                  |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+FoamFile
+{
+    version         2;
+    format          ascii;
+    class           dictionary;
+    object          DVMProperties;
+}
+
+writeDistributions false;
+
+batchEquilibrium true;
+
+profileTimings  true;
+
+collisionOperator relaxation;
+
+relaxationScheme implicit;
+
+relaxationLimitedReconstruction true;
+
+collisionModel  Shakhov;
+
+collisionScale  1;
+
+collisionExponent 0;
+
+boundCollisionEquilibrium true;
+
+conservativeCollisionCorrection true;
+
+collisionPositivityCorrection true;
+
+minTemperature  1.0000000000000001e-09;
+
+minDistribution 0;
+
+conservativeProjectionCorrection true;
+
+projectionSafetyFactor 0.94999999999999996;
+
+projectionMomentTolerance 1e-10;
+
+tcheremissine
+{
+    angularSamples  2;
+    pairStride      1;
+    minimumProduct  1.0000000000000001e-290;
+}
+
+fastSpectral
+{
+    angularResolution 5;
+    radialResolution 128;
+    cutoffRadius    6;
+    KnPrime         1;
+    alpha           1;
+    gamma           0;
+    zeroPadding     true;
+    paddingFactor   2;
+    conservationCorrection true;
+}
+
+velocitySpace
+{
+    xiMin           ( -6 -6 -6 );
+    xiMax           ( 6 6 6 );
+    nXiPerDim       9;
+}
+
+boundaries
+{
+    macroUpdate     grad13Increment;
+    wallPatches     ( movingWall fixedWalls );
+    farFieldPatches ( );
+    outletPatches   ( );
+    wallStates
+    {
+        movingWall
+        {
+            U               ( 0.20000000000000001 0 0 );
+            T               1.1000000000000001;
+        }
+        fixedWalls
+        {
+            U               ( 0 0 0 );
+            T               1;
+        }
+    }
+}
+
+
+// ************************************************************************* //

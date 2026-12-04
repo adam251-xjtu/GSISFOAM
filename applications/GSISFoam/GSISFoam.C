@@ -22,7 +22,6 @@ Description
 #include "kinetic/kineticSolverFactory.H"
 #include "macro/macroFluxSchemeFactory.H"
 #include "macro/implicitMacroCorrection.H"
-#include "macro/ffdMacroIteration.H"
 #include "macro/densityLuSgsIteration.H"
 #include "kinetic/gsisScopedTimer.H"
 
@@ -96,7 +95,6 @@ int main(int argc, char *argv[])
 
 
         gsisConverged = false;
-        scalar macroForcingTarget=macroForcingCeiling;
         bool macroWarmValid=false;
         scalarField warmRho,warmT,warmP,warmE;
         vectorField warmU;
@@ -110,12 +108,7 @@ int main(int argc, char *argv[])
         // The physical time index stays fixed throughout this coupling loop.
         for (label gsisIter = 0; gsisIter < maxOuterIter; ++gsisIter)
         {
-            // Inexact early synthetic solves; the final acceptance remains strict.
-            if (ffdMacro && macroForcing>0 && gsisIter)
-                macroForcingTarget=min(macroForcingTarget,macroForcing
-                    *max(macroResidualValue,kineticResidualValue));
-            const scalar macroSolveTolerance=ffdMacro && macroForcing>0
-                ? max(macroTolerance,macroForcingTarget) : macroTolerance;
+            const scalar macroSolveTolerance = macroTolerance;
             volScalarField rhoPrev
             (
                 IOobject
@@ -349,9 +342,7 @@ int main(int argc, char *argv[])
                         << macroInnerResidualValue << ", target=" << macroSolveTolerance << nl;
                 }
 
-                // An exact work budget makes the inexact macro map independent
-                // of residual-threshold crossings during GSIS coupling.
-                if (macroInnerResidualValue <= macroSolveTolerance && !ffdFixedMacroCorrectors)
+                if (macroInnerResidualValue <= macroSolveTolerance)
                 {
                     break;
                 }
@@ -364,18 +355,7 @@ int main(int argc, char *argv[])
 
             if (macroInnerResidualValue > macroTolerance)
             {
-                if (ffdBudgetedMacro)
-                {
-                    // Continue coupling with a bounded approximate macro solve.
-                    // convergenceCheck.H still requires the full macro residual
-                    // tolerance before accepting the physical time step.
-                    Info<< "  FFD inexact macro solve after "
-                        << spentMacroCorrectors << " correctors: residual="
-                        << macroInnerResidualValue
-                        << ", target=" << macroSolveTolerance
-                        << "; continue GSIS coupling." << nl;
-                }
-                else if (macroRequireConvergence && macroSolve)
+                if (macroRequireConvergence && macroSolve)
                 {
                     FatalErrorInFunction
                         << "Macro equations failed to converge after "
