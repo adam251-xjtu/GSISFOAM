@@ -16,9 +16,25 @@ dvmBoundaryCache::dvmBoundaryCache(const fvMesh& mesh,const word& dictName)
 {
     const IOdictionary dict(IOobject(dictName,mesh.time().constant(),mesh,
         IOobject::READ_IF_PRESENT,IOobject::NO_WRITE,false));
+    minTemperature_=dict.lookupOrDefault<scalar>("minTemperature",VSMALL);
+    minDistribution_=dict.lookupOrDefault<scalar>("minDistribution",0.0);
+    if (mesh.foundObject<IOdictionary>("GSISProperties"))
+    {
+        const IOdictionary& gp=mesh.lookupObject<IOdictionary>("GSISProperties");
+        if (gp.found("gasModel"))
+            gasConstant_=gp.subDict("gasModel").lookupOrDefault<scalar>("R",gasConstant_);
+    }
+    else
+    {
+        const IOdictionary gp(IOobject("GSISProperties",mesh.time().constant(),mesh,
+            IOobject::READ_IF_PRESENT,IOobject::NO_WRITE,false));
+        if (gp.found("gasModel"))
+            gasConstant_=gp.subDict("gasModel").lookupOrDefault<scalar>("R",gasConstant_);
+    }
     readDvmVelocityGrid(dict,xi_,weights_);
     reflection_.reset(new velocityReflection(xi_,weights_));
-    const dictionary boundaries=mergedBoundaryControls(mesh,dict.optionalSubDict("boundaries"));
+    boundaries_=mergedBoundaryControls(mesh,dict.optionalSubDict("boundaries"));
+    const dictionary& boundaries=boundaries_;
     cll_.reset(new cllOperatorCache(xi_,weights_,commonBoundaryProperties(mesh).optionalSubDict("CLL")));
     wallSnapshot_.setSize(mesh.boundary().size());
     scatteringValues_.setSize(mesh.boundary().size());
@@ -34,7 +50,12 @@ dvmBoundaryCache::dvmBoundaryCache(const fvMesh& mesh,const word& dictName)
         scatteringValid_[p].setSize(mesh.boundary()[p].size(),false);
     }
     predictedWall_.setSize(mesh.boundary().size());
-    forAll(predictedWall_,p) predictedWall_[p].setSize(mesh.boundary()[p].size(),false);
+    wallStateValid_.setSize(mesh.boundary().size());
+    forAll(predictedWall_,p)
+    {
+        predictedWall_[p].setSize(mesh.boundary()[p].size(),false);
+        wallStateValid_[p].setSize(mesh.boundary()[p].size(),false);
+    }
 }
 void dvmBoundaryCache::storeWall
 (label p,label f,const dvmDiffuseWallState& state,bool predicted)
@@ -45,6 +66,7 @@ void dvmBoundaryCache::storeWall
     wallRho_.boundaryFieldRef()[p][f]=state.rho;
     wallT_.boundaryFieldRef()[p][f]=state.T;
     predictedWall_[p][f]=predicted;
+    wallStateValid_[p][f]=true;
 }
 dvmDiffuseWallState dvmBoundaryCache::wallState(label p,label f) const
 {
@@ -52,7 +74,11 @@ dvmDiffuseWallState dvmBoundaryCache::wallState(label p,label f) const
 }
 void dvmBoundaryCache::clearWallPredictions()
 {
-    for (auto& patch : predictedWall_) patch=false;
+    forAll(predictedWall_,p)
+    {
+        predictedWall_[p]=false;
+        wallStateValid_[p]=false;
+    }
 }
 scalar dvmBoundaryCache::scatteredValue
 (
@@ -92,7 +118,11 @@ void dvmBoundaryCache::synchronize(const PtrList<volScalarField>& fields)
         const auto& patch=mesh_.boundary()[p];
         outgoingMass_[p].setSize(patch.size()); outgoingMass_[p]=0;
         outgoingEnergy_[p].setSize(patch.size()); outgoingEnergy_[p]=0;
-        if (patch.coupled()) continue;
+        if (patch.coupled() || patch.type()=="empty" || !patch.size()) continue;
+        forAll(patch,f)
+        {
+            if (!predictedWall_[p][f]) wallStateValid_[p][f]=false;
+        }
         if (scatteredPatch_[p])
         {
             scatteringValid_[p]=false;
@@ -103,12 +133,22 @@ void dvmBoundaryCache::synchronize(const PtrList<volScalarField>& fields)
             }
         }
         const vectorField normal(patch.nf());
-        forAll(xi_,dv) forAll(patch,f)
+        const labelUList& faceCells=patch.faceCells();
+        forAll(xi_,dv)
         {
-            const scalar flux=weights_[dv]*max(xi_[dv]&normal[f],scalar(0))
-                *fields[dv][patch.faceCells()[f]];
-            outgoingMass_[p][f]+=flux;
-            outgoingEnergy_[p][f]+=0.5*magSqr(xi_[dv])*flux;
+            const scalarField& fCells=fields[dv].primitiveField();
+            const scalar w=weights_[dv];
+            const scalar eHalf=0.5*magSqr(xi_[dv]);
+            forAll(patch,f)
+            {
+                const scalar vn=xi_[dv]&normal[f];
+                if (vn>0)
+                {
+                    const scalar flux=w*vn*fCells[faceCells[f]];
+                    outgoingMass_[p][f]+=flux;
+                    outgoingEnergy_[p][f]+=eHalf*flux;
+                }
+            }
         }
     }
     synchronized_=true;
@@ -116,17 +156,25 @@ void dvmBoundaryCache::synchronize(const PtrList<volScalarField>& fields)
 void dvmBoundaryCache::changed(label dv,const scalarField& before,const scalarField& after)
 {
     if (!synchronized_) return;
+    const scalar w=weights_[dv];
+    const scalar eHalf=0.5*magSqr(xi_[dv]);
     forAll(mesh_.boundary(),p)
     {
         const auto& patch=mesh_.boundary()[p];
-        if (patch.coupled()) continue;
+        if (patch.coupled() || patch.type()=="empty" || !patch.size()) continue;
         const vectorField normal(patch.nf());
+        const labelUList& faceCells=patch.faceCells();
         forAll(patch,f)
         {
-            const label c=patch.faceCells()[f];
-            const scalar flux=weights_[dv]*max(xi_[dv]&normal[f],scalar(0))*(after[c]-before[c]);
+            const scalar vn=xi_[dv]&normal[f];
+            if (vn<=0) continue;
+            const label c=faceCells[f];
+            const scalar diff=after[c]-before[c];
+            if (diff==0) continue;
+            const scalar flux=w*vn*diff;
             outgoingMass_[p][f]+=flux;
-            outgoingEnergy_[p][f]+=0.5*magSqr(xi_[dv])*flux;
+            outgoingEnergy_[p][f]+=eHalf*flux;
+            if (!predictedWall_[p][f]) wallStateValid_[p][f]=false;
         }
     }
 }
@@ -157,6 +205,11 @@ scalar dvmBoundaryCache::normalizedValue(label dv,const vector& U,scalar T,scala
 {
     const auto& data=shape(Zero,U,T,R);
     return data.values[dv]/max(data.normalizer,VSMALL);
+}
+const dvmBoundaryCache::Shape& dvmBoundaryCache::maxwellianShape
+(const vector& U,scalar T,scalar R) const
+{
+    return shape(Zero,U,T,R);
 }
 scalar dvmBoundaryCache::wallDensity(scalar mass,const vector& n,const vector& U,scalar T,scalar R) const
 {

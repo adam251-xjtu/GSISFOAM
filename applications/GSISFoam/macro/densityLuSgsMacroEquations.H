@@ -1,7 +1,3 @@
-// Build all five conservative residual components from the same corrected
-// face fluxes before applying the coupled LU-SGS increment.
-p=rho*R*T;
-p.correctBoundaryConditions();
 #include "updateDensityMacroFlux.H"
 const volScalarField luMassResidual
 (
@@ -42,5 +38,3 @@ rho.correctBoundaryConditions();U.correctBoundaryConditions();T.correctBoundaryC
 p=rho*R*T;p.correctBoundaryConditions();
 rhoE=rho*Cv*T+0.5*rho*magSqr(U);rhoE.correctBoundaryConditions();
 mu=gsisTransport.mu(T);kappa=gsisTransport.kappa(T);
-phi=fvc::flux(U);
-#include "updateDensityMacroFlux.H"

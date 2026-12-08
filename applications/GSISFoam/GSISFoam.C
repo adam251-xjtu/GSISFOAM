@@ -189,6 +189,7 @@ int main(int argc, char *argv[])
             macroInnerResidualValue = doMacroSolve ? GREAT : 0.0;
 
             gsisScopedTimer macroTimer(profileTimings, macroSeconds);
+            if (luSgsMacroPtr.valid()) luSgsMacroPtr->resetDiagnostics();
             label spentMacroCorrectors=0;
             scalar massBalanceValue=0,momentumBalanceValue=0,energyBalanceValue=0;
             scalar macroChangeResidualValue=0;
@@ -247,74 +248,60 @@ int main(int argc, char *argv[])
                     #include "macroEquations.H"
                 }
 
-                volScalarField rhoMacroDelta
-                (
-                    IOobject
-                    (
-                        "rhoMacroDelta",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    mag(rho - rhoMacroPrev)
-                );
-
-                volVectorField UMacroDelta
-                (
-                    IOobject
-                    (
-                        "UMacroDelta",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    U - UPrev
-                );
-
-                volScalarField TMacroDelta
-                (
-                    IOobject
-                    (
-                        "TMacroDelta",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    mag(T - TMacroPrev)
-                );
-
-                const scalar rhoMacroResidual =
-                    gMax(rhoMacroDelta.primitiveField())
-                   /(gMax(mag(rho.primitiveField())) + VSMALL);
-
-                const scalar UMacroResidual =
-                    gMax(mag(UMacroDelta.primitiveField()))
-                   /max
-                    (
-                        gMax(mag(U.primitiveField())),
-                        macroResidualVelocityScale>0 ? macroResidualVelocityScale
-                            : Foam::sqrt(R.value()*gMax(T.primitiveField()))
-                    );
-
-                const scalar TMacroResidual =
-                    gMax(TMacroDelta.primitiveField())
-                   /(gMax(mag(T.primitiveField())) + VSMALL);
-
-                macroInnerResidualValue =
-                    max
-                    (
-                        rhoMacroResidual,
-                        max(UMacroResidual, TMacroResidual)
-                    );
-                macroChangeResidualValue=macroInnerResidualValue;
-
                 // An unchecked corrector cannot terminate or accept coupling.
                 const bool checkBalance=(macroIter+1)%macroBalanceCheckInterval==0
                     || macroIter==macroIterationLimit-1;
+                const bool needMacroReport = (macroIter % macroReportSteps == 0);
                 scalar macroBalanceResidualValue=GREAT;
+
+                if (checkBalance || needMacroReport)
+                {
+                    FixedList<scalar, 7> macroRed(0.0);
+                    {
+                        const scalarField& rCur = rho.primitiveField();
+                        const scalarField& rPre = rhoMacroPrev.primitiveField();
+                        const vectorField& uCur = U.primitiveField();
+                        const vectorField& uPre = UPrev.primitiveField();
+                        const scalarField& tCur = T.primitiveField();
+                        const scalarField& tPre = TMacroPrev.primitiveField();
+                        forAll(rCur, c)
+                        {
+                            macroRed[0] = max(macroRed[0], mag(rCur[c] - rPre[c]));
+                            macroRed[1] = max(macroRed[1], mag(rCur[c]));
+                            macroRed[2] = max(macroRed[2], mag(uCur[c] - uPre[c]));
+                            macroRed[3] = max(macroRed[3], mag(uCur[c]));
+                            macroRed[4] = max(macroRed[4], tCur[c]);
+                            macroRed[5] = max(macroRed[5], mag(tCur[c] - tPre[c]));
+                            macroRed[6] = max(macroRed[6], mag(tCur[c]));
+                        }
+                    }
+                    reduce(macroRed, maxOp<scalar>());
+
+                    const scalar rhoMacroResidual =
+                        macroRed[0]/(macroRed[1] + VSMALL);
+
+                    const scalar UMacroResidual =
+                        macroRed[2]
+                       /max
+                        (
+                            macroRed[3],
+                            macroResidualVelocityScale > 0
+                          ? macroResidualVelocityScale
+                          : Foam::sqrt(R.value()*macroRed[4])
+                        );
+
+                    const scalar TMacroResidual =
+                        macroRed[5]/(macroRed[6] + VSMALL);
+
+                    macroInnerResidualValue =
+                        max
+                        (
+                            rhoMacroResidual,
+                            max(UMacroResidual, TMacroResidual)
+                        );
+                    macroChangeResidualValue=macroInnerResidualValue;
+                }
+
                 if (checkBalance)
                 {
                     gsisScopedTimer balanceTimer(profileMacro,macroBalanceSeconds);
@@ -333,7 +320,7 @@ int main(int argc, char *argv[])
 
                 if
                 (
-                    macroIter % macroReportSteps == 0
+                    needMacroReport
                  || macroInnerResidualValue <= macroSolveTolerance
                  || macroIter == macroIterationLimit - 1
                 )
@@ -347,6 +334,14 @@ int main(int argc, char *argv[])
                 {
                     break;
                 }
+            }
+            if (doMacroSolve && densityBasedMacro && luSgsMacro)
+            {
+                #include "macro/updateDensityMacroFlux.H"
+            }
+            if (doMacroSolve && luSgsMacroPtr.valid())
+            {
+                luSgsMacroPtr->reportDiagnostics();
             }
             macroTimer.stop();
             if (doMacroSolve)

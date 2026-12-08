@@ -58,44 +58,21 @@ void gsisDVMDistributionFvPatchScalarField::readProperties() const
 
     const fvMesh& mesh = patch().boundaryMesh().mesh();
 
-    IOdictionary dvmProperties
-    (
-        IOobject
-        (
-            dvmPropertiesName_,
-            mesh.time().constant(),
-            mesh,
-            IOobject::READ_IF_PRESENT,
-            IOobject::NO_WRITE
-        )
-    );
+    cache_=&dvmBoundaryCache::New(mesh,dvmPropertiesName_);
 
-    IOdictionary gsisProperties
-    (
-        IOobject
-        (
-            gsisPropertiesName_,
-            mesh.time().constant(),
-            mesh,
-            IOobject::READ_IF_PRESENT,
-            IOobject::NO_WRITE
-        )
-    );
-
-    minTemperature_ =
-        dvmProperties.lookupOrDefault<scalar>("minTemperature", VSMALL);
-
-    minDistribution_ =
-        dvmProperties.lookupOrDefault<scalar>("minDistribution", 0.0);
-
-    if (gsisProperties.found("gasModel"))
+    minTemperature_ = cache_->minTemperature();
+    minDistribution_ = cache_->minDistribution();
+    R_ = cache_->gasConstant();
+    if (gsisPropertiesName_ != "GSISProperties" && mesh.foundObject<IOdictionary>(gsisPropertiesName_))
     {
-        const dictionary& gasModel = gsisProperties.subDict("gasModel");
-        R_ = gasModel.lookupOrDefault<scalar>("R", R_);
+        const IOdictionary& gp = mesh.lookupObject<IOdictionary>(gsisPropertiesName_);
+        if (gp.found("gasModel"))
+        {
+            R_ = gp.subDict("gasModel").lookupOrDefault<scalar>("R", R_);
+        }
     }
 
-    const dictionary boundaryDict=mergedBoundaryControls
-        (mesh,dvmProperties.optionalSubDict("boundaries"));
+    const dictionary& boundaryDict = cache_->boundaries();
 
     if (boundaryDict.found("wallPatches"))
     {
@@ -122,7 +99,58 @@ void gsisDVMDistributionFvPatchScalarField::readProperties() const
         farFieldStates_ = boundaryDict.subDict("farFieldStates");
     }
 
-    cache_=&dvmBoundaryCache::New(mesh,dvmPropertiesName_);
+    dv_ = distributionIndex();
+
+    const word patchName = patch().name();
+    const word patchType = patch().type();
+    isSymmetry_ = kineticSymmetry(patchType);
+    isWall_ = !isSymmetry_ && (patchType == "wall" || patchListed(wallPatches_, patchName));
+    isFarField_ = !isSymmetry_ && patchListed(farFieldPatches_, patchName);
+    isOutlet_ = !isSymmetry_ && patchListed(outletPatches_, patchName);
+
+    if (label(isWall_) + label(isFarField_) + label(isOutlet_) > 1)
+    {
+        FatalErrorInFunction
+            << "Conflicting DVM boundary classifications on patch "
+            << patchName << exit(FatalError);
+    }
+
+    hasWallState_ = wallStates_.found(patchName);
+    hasWallU_ = false;
+    hasWallT_ = false;
+    isDiffuseWall_ = true;
+    thermalType_ = "isothermal";
+    heatIntoGas_ = 0;
+    configuredWallDict_.clear();
+    if (hasWallState_)
+    {
+        configuredWallDict_ = wallStates_.subDict(patchName);
+        hasWallU_ = configuredWallDict_.found("U");
+        hasWallT_ = configuredWallDict_.found("T");
+        if (hasWallU_) wallU_ = configuredWallDict_.get<vector>("U");
+        if (hasWallT_) wallT_ = configuredWallDict_.get<scalar>("T");
+        thermalType_ = configuredWallDict_.lookupOrDefault<word>("thermalType", "isothermal");
+        if (thermalType_ == "heatFlux")
+        {
+            heatIntoGas_ = configuredWallDict_.get<scalar>("heatFlux");
+        }
+        isDiffuseWall_ = wallScatteringParameters(configuredWallDict_).diffuse();
+    }
+
+    prescribedFarField_ = isFarField_ && farFieldStates_.found(patchName);
+    hasFarStateComplete_ = false;
+    if (prescribedFarField_)
+    {
+        const dictionary& ffState = farFieldStates_.subDict(patchName);
+        hasFarStateComplete_ =
+            ffState.found("rho") && ffState.found("U") && ffState.found("T");
+        if (hasFarStateComplete_)
+        {
+            farRho_ = ffState.get<scalar>("rho");
+            farU_ = ffState.get<vector>("U");
+            farT_ = ffState.get<scalar>("T");
+        }
+    }
 
     propertiesRead_ = true;
 }
@@ -176,7 +204,7 @@ dvmDiffuseWallState gsisDVMDistributionFvPatchScalarField::wallStateFromOutgoing
     const scalar heatIntoGas
 ) const
 {
-    if (cache_->wallPrediction(patch().index(),facei))
+    if (cache_->wallPrediction(patch().index(),facei) || cache_->wallStateCached(patch().index(),facei))
         return cache_->wallState(patch().index(),facei);
     const objectRegistry& obr = db();
 
@@ -380,16 +408,18 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
 
     readProperties();
 
-    const label dv = distributionIndex();
-    const word patchName = patch().name();
-    const word patchType = patch().type();
-    if (kineticSymmetry(patchType))
+    const label dv = dv_;
+    const label patchIdx = patch().index();
+    const word& patchName = patch().name();
+    const vector& xiDv = xi()[dv];
+
+    if (isSymmetry_)
     {
         const vectorField normal(patch().nf());
         refGrad()=0;
         refValue()=patchInternalField();
         valueFraction()=0;
-        forAll(normal,f) if ((xi()[dv] & normal[f])<0)
+        forAll(normal,f) if ((xiDv & normal[f])<0)
         {
             const label donor=cache_->reflectedVelocity(normal[f],dv);
             refValue()[f]=db().lookupObject<volScalarField>("f_"+name(donor))
@@ -400,22 +430,16 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
         return;
     }
 
-    const bool wallPatch =
-        patchType == "wall" || patchListed(wallPatches_, patchName);
-
-    const bool farFieldPatch = patchListed(farFieldPatches_, patchName);
-    const bool outletPatch = patchListed(outletPatches_, patchName);
-
-    if (label(wallPatch) + label(farFieldPatch) + label(outletPatch) > 1)
-    {
-        FatalErrorInFunction
-            << "Conflicting DVM boundary classifications on patch "
-            << patchName << exit(FatalError);
-    }
-
     refGrad() = 0.0;
     valueFraction() = 0.0;
     refValue() = patchInternalField();
+
+    const label nFaces = patch().size();
+    if (!nFaces)
+    {
+        mixedFvPatchScalarField::updateCoeffs();
+        return;
+    }
 
     const vectorField n(patch().nf());
     const fvPatchScalarField& rhoP =
@@ -425,11 +449,7 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
     const fvPatchScalarField& Tp =
         patch().lookupPatchField<volScalarField>(TName_);
 
-    scalarField wallDensity(patch().size(), 0.0);
-    vectorField wallVelocity(patch().size(), vector::zero);
-    scalarField wallTemperature(patch().size(), 0.0);
-
-    if (wallPatch)
+    if (isWall_)
     {
         if (minDistribution_ > 0)
         {
@@ -441,12 +461,7 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
         if
         (
             (Up.type() == "gsisKineticValue" || Tp.type() == "gsisKineticValue")
-         &&
-            (
-                !wallStates_.found(patchName)
-             || !wallStates_.subDict(patchName).found("U")
-             || !wallStates_.subDict(patchName).found("T")
-            )
+         && (!hasWallState_ || !hasWallU_ || !hasWallT_)
         )
         {
             FatalErrorInFunction
@@ -455,89 +470,87 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
                 << "DVMProperties.boundaries.wallStates."
                 << exit(FatalError);
         }
-        forAll(wallDensity, facei)
+
+        const dvmBoundaryCache::Shape* cachedShape = nullptr;
+        vector cachedU(GREAT, GREAT, GREAT);
+        scalar cachedT = -1;
+
+        for (label facei = 0; facei < nFaces; ++facei)
         {
-            wallVelocity[facei] = Up[facei];
-            wallTemperature[facei] = Tp[facei];
-            word thermalType("isothermal");
-            scalar heatIntoGas = 0;
+            const scalar xiN = xiDv & n[facei];
+            const bool incoming = xiN < 0.0;
+            const bool needWallState = incoming || !cache_->wallStateCached(patchIdx, facei);
 
-            if (wallStates_.found(patchName))
+            if (!needWallState)
             {
-                const dictionary& wallState =
-                    wallStates_.subDict(patchName);
-
-                wallVelocity[facei] =
-                    wallState.lookupOrDefault<vector>
-                    (
-                        "U",
-                        wallVelocity[facei]
-                    );
-                wallTemperature[facei] =
-                    wallState.lookupOrDefault<scalar>
-                    (
-                        "T",
-                        wallTemperature[facei]
-                    );
-                thermalType = wallState.lookupOrDefault<word>
-                    ("thermalType", "isothermal");
-                if (thermalType == "heatFlux")
-                    heatIntoGas = wallState.get<scalar>("heatFlux");
+                valueFraction()[facei] = 0.0;
+                continue;
             }
 
-            if
-            (
-                wallTemperature[facei] <= 0
-             || mag(wallVelocity[facei] & n[facei]) > SMALL
-            )
+            const vector wU = hasWallU_ ? wallU_ : Up[facei];
+            const scalar wT = hasWallT_ ? wallT_ : Tp[facei];
+
+            if (wT <= 0 || mag(wU & n[facei]) > SMALL)
             {
                 FatalErrorInFunction
                     << "DVM wall requires positive temperature and tangential "
                     << "wall motion on this fixed mesh: " << patchName
                     << exit(FatalError);
             }
-            const dictionary configured=wallStates_.optionalSubDict(patchName);
-            if (!wallScatteringParameters(configured).diffuse())
+
+            if (!isDiffuseWall_)
             {
-                cache_->scatteredValue(patch().index(),facei,dv,configured,
-                    wallVelocity[facei],wallTemperature[facei],R_,minTemperature_);
-                const auto state=cache_->wallState(patch().index(),facei);
-                wallDensity[facei]=state.rho; wallTemperature[facei]=state.T;
+                const scalar scVal = cache_->scatteredValue
+                (
+                    patchIdx, facei, dv, configuredWallDict_,
+                    wU, wT, R_, minTemperature_
+                );
+                if (incoming)
+                {
+                    refValue()[facei] = scVal;
+                    valueFraction()[facei] = 1.0;
+                }
                 continue;
             }
+
             const dvmDiffuseWallState state =
                 wallStateFromOutgoingFlux
                 (
-                    facei,
-                    n[facei],
-                    wallVelocity[facei],
-                    wallTemperature[facei],
-                    thermalType,
-                    heatIntoGas
+                    facei, n[facei], wU, wT, thermalType_, heatIntoGas_
                 );
-            wallDensity[facei] = state.rho;
-            wallTemperature[facei] = state.T;
+
+            if (incoming)
+            {
+                const scalar effT = max(state.T, minTemperature_);
+                if (!cachedShape || wU != cachedU || effT != cachedT)
+                {
+                    cachedShape = &cache_->maxwellianShape(wU, effT, R_);
+                    cachedU = wU;
+                    cachedT = effT;
+                }
+                refValue()[facei] = max
+                (
+                    state.rho*cachedShape->values[dv]/max(cachedShape->normalizer, VSMALL),
+                    minDistribution_
+                );
+                valueFraction()[facei] = 1.0;
+            }
         }
+
+        mixedFvPatchScalarField::updateCoeffs();
+        return;
     }
 
-    const bool prescribedFarField =
-        farFieldPatch && farFieldStates_.found(patchName);
     const bool kineticFarField =
-        farFieldPatch
+        isFarField_
      && (
             rhoP.type() == "gsisKineticValue"
          || Up.type() == "gsisKineticValue"
          || Tp.type() == "gsisKineticValue"
         );
-    if (prescribedFarField || kineticFarField)
+    if (prescribedFarField_ || kineticFarField)
     {
-        if
-        (
-            !prescribedFarField
-         || !farFieldStates_.subDict(patchName).found("rho")
-         || !farFieldStates_.subDict(patchName).found("U")
-         || !farFieldStates_.subDict(patchName).found("T")
-        )
+        if (!prescribedFarField_ || !hasFarStateComplete_)
         {
             FatalErrorInFunction
                 << "Kinetic macro far-field patch " << patchName
@@ -547,57 +560,39 @@ void gsisDVMDistributionFvPatchScalarField::updateCoeffs()
         }
     }
 
-    forAll(refValue(), facei)
+    if (isFarField_)
     {
-        const scalar xiN = xi()[dv] & n[facei];
-        const bool incoming = xiN < 0.0;
+        const dvmBoundaryCache::Shape* cachedShape = nullptr;
+        vector cachedU(GREAT, GREAT, GREAT);
+        scalar cachedT = -1;
 
-        if (wallPatch && incoming)
+        for (label facei = 0; facei < nFaces; ++facei)
         {
-            const dictionary state=wallStates_.optionalSubDict(patchName);
-            refValue()[facei] = !wallScatteringParameters(state).diffuse()
-              ? cache_->scatteredValue(patch().index(),facei,dv,state,
-                    wallVelocity[facei],wallTemperature[facei],R_,minTemperature_)
-              : patchMaxwellianValue
-                (
-                    dv,
-                    wallDensity[facei],
-                    wallVelocity[facei],
-                    wallTemperature[facei]
-                );
-            valueFraction()[facei] = 1.0;
-        }
-        else if (farFieldPatch && incoming)
-        {
-            scalar rhoIn = rhoP[facei];
-            vector UIn = Up[facei];
-            scalar TIn = Tp[facei];
-            if (prescribedFarField)
+            if ((xiDv & n[facei]) < 0.0)
             {
-                const dictionary& state = farFieldStates_.subDict(patchName);
-                rhoIn = state.get<scalar>("rho");
-                UIn = state.get<vector>("U");
-                TIn = state.get<scalar>("T");
-            }
-            if (rhoIn <= 0 || TIn <= 0)
-            {
-                FatalErrorInFunction
-                    << "DVM far-field requires positive density and "
-                    << "temperature: " << patchName << exit(FatalError);
-            }
-            refValue()[facei] =
-                patchMaxwellianValue
+                const scalar rhoIn = prescribedFarField_ ? farRho_ : rhoP[facei];
+                const vector UIn = prescribedFarField_ ? farU_ : Up[facei];
+                const scalar TIn = prescribedFarField_ ? farT_ : Tp[facei];
+                if (rhoIn <= 0 || TIn <= 0)
+                {
+                    FatalErrorInFunction
+                        << "DVM far-field requires positive density and "
+                        << "temperature: " << patchName << exit(FatalError);
+                }
+                const scalar effT = max(TIn, minTemperature_);
+                if (!cachedShape || UIn != cachedU || effT != cachedT)
+                {
+                    cachedShape = &cache_->maxwellianShape(UIn, effT, R_);
+                    cachedU = UIn;
+                    cachedT = effT;
+                }
+                refValue()[facei] = max
                 (
-                    dv,
-                    rhoIn,
-                    UIn,
-                    TIn
+                    rhoIn*cachedShape->values[dv]/max(cachedShape->normalizer, VSMALL),
+                    minDistribution_
                 );
-            valueFraction()[facei] = 1.0;
-        }
-        else if (outletPatch || !incoming)
-        {
-            valueFraction()[facei] = 0.0;
+                valueFraction()[facei] = 1.0;
+            }
         }
     }
 

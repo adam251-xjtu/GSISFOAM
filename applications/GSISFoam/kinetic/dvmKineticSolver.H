@@ -10,6 +10,7 @@
 #include "dvmVelocityGrid.H"
 #include "../macro/macroWallLayer.H"
 #include "gsisDVMPeriodicFvPatchScalarField.H"
+#include "batchedDvmTransport.H"
 #include <cmath>
 
 namespace Foam
@@ -48,6 +49,8 @@ class dvmKineticSolver
     };
 
     IOdictionary dvmProperties_;
+    Switch batchedTransportEnabled_;
+    autoPtr<batchedDvmTransport> batchedTransport_;
     word macroBoundaryUpdate_;
     List<List<macroBoundaryFace>> macroBoundaryFaces_;
     mutable scalar maxBoundaryIncrement_ = 0;
@@ -449,56 +452,102 @@ class dvmKineticSolver
         return tEq;
     }
 
-    List<scalarField> batchedCollisionEquilibria() const
+    List<scalarField> batchedCollisionEquilibria(const bool applyConservation = false) const
     {
-        List<scalarField> result(xi_.size());
-        forAll(result, dv) result[dv].setSize(rho_.size());
-        scalarList values, gaussian(xi_.size());
+        const label nDV = xi_.size();
+        const label nCells = rho_.size();
+        List<scalarField> result(nDV);
+        for (label dv = 0; dv < nDV; ++dv) result[dv].setSize(nCells);
+
         const scalar R = transport_.R().value();
         const scalar Pr = max(transport_.Pr().value(), SMALL);
-        forAll(rho_, celli)
+        const bool isShakhov = isShakhovCollision();
+        const bool isESBGK = isESBGKCollision();
+        const label tileSize = 16;
+
+        List<scalarList> tile(tileSize);
+        for (label b = 0; b < tileSize; ++b) tile[b].setSize(nDV);
+        scalarList gaussian(isESBGK ? nDV : 0);
+
+        for (label c0 = 0; c0 < nCells; c0 += tileSize)
         {
-            fillCellMaxwellian(rho_[celli], U_[celli], T_[celli], values);
-            const scalar theta = max(R*max(T_[celli], minTemperature_), VSMALL);
-            bool applyBound = isShakhovCollision();
-            if (isShakhovCollision())
+            const label bCount = min(tileSize, nCells - c0);
+            for (label b = 0; b < bCount; ++b)
             {
-                const scalar pressure = max(rho_[celli]*theta, VSMALL);
-                forAll(xi_, dv)
+                const label celli = c0 + b;
+                scalarList& values = tile[b];
+                fillCellMaxwellian(rho_[celli], U_[celli], T_[celli], values);
+                const scalar theta = max(R*max(T_[celli], minTemperature_), VSMALL);
+                bool applyBound = isShakhov;
+                if (isShakhov)
                 {
-                    const vector c = xi_[dv] - U_[celli];
-                    values[dv] *= 1.0 + (1.0 - Pr)*(c & relaxationHeatFlux_[celli])
-                        *(magSqr(c)/theta - 5.0)/(5.0*pressure*theta);
+                    const scalar pressure = max(rho_[celli]*theta, VSMALL);
+                    const scalar invTheta = 1.0/theta;
+                    const scalar coeff = (1.0 - Pr)/(5.0*pressure*theta);
+                    const vector uCell = U_[celli];
+                    const vector qCell = relaxationHeatFlux_[celli];
+                    for (label dv = 0; dv < nDV; ++dv)
+                    {
+                        const vector c = xi_[dv] - uCell;
+                        values[dv] *= 1.0 + coeff*(c & qCell)*(magSqr(c)*invTheta - 5.0);
+                    }
                 }
-            }
-            else if (isESBGKCollision())
-            {
-                scalar denominator = VSMALL;
-                bool validCell = true;
-                forAll(xi_, dv)
+                else if (isESBGK)
                 {
-                    bool valid = true;
-                    gaussian[dv] = esbgkRawValue
-                    (
-                        xi_[dv], rho_[celli], U_[celli], T_[celli],
-                        relaxationStress_[celli], valid
-                    );
-                    denominator += weights_[dv].value()*gaussian[dv];
-                    validCell = validCell && valid;
+                    scalar denominator = VSMALL;
+                    bool validCell = true;
+                    for (label dv = 0; dv < nDV; ++dv)
+                    {
+                        bool valid = true;
+                        gaussian[dv] = esbgkRawValue
+                        (
+                            xi_[dv], rho_[celli], U_[celli], T_[celli],
+                            relaxationStress_[celli], valid
+                        );
+                        denominator += weights_[dv].value()*gaussian[dv];
+                        validCell = validCell && valid;
+                    }
+                    if (validCell)
+                    {
+                        const scalar scale = max(rho_[celli], VSMALL)/denominator;
+                        for (label dv = 0; dv < nDV; ++dv) values[dv] = gaussian[dv]*scale;
+                    }
+                    applyBound = validCell;
                 }
-                if (validCell)
-                {
-                    forAll(values, dv)
-                        values[dv] = max(rho_[celli], VSMALL)
-                            *gaussian[dv]/denominator;
-                }
-                applyBound = validCell;
-            }
-            forAll(values, dv)
-            {
                 if (boundCollisionEquilibrium_ && applyBound)
-                    values[dv] = max(values[dv], minDistribution_);
-                result[dv][celli] = values[dv];
+                {
+                    for (label dv = 0; dv < nDV; ++dv)
+                    {
+                        if (values[dv] < minDistribution_) values[dv] = minDistribution_;
+                    }
+                }
+                if (applyConservation)
+                {
+                    scalar error = GREAT;
+                    label activations = 0;
+                    if
+                    (
+                        !projectCellMoments
+                        (
+                            values, rho_[celli], U_[celli], T_[celli],
+                            activations, error
+                        )
+                    )
+                    {
+                        FatalErrorInFunction
+                            << "Conservative relaxation equilibrium is not "
+                            << "realizable in cell " << celli
+                            << "; refine/expand velocitySpace." << exit(FatalError);
+                    }
+                }
+            }
+            for (label dv = 0; dv < nDV; ++dv)
+            {
+                scalar* dst = result[dv].data() + c0;
+                for (label b = 0; b < bCount; ++b)
+                {
+                    dst[b] = tile[b][dv];
+                }
             }
         }
         return result;
@@ -516,17 +565,50 @@ class dvmKineticSolver
 
         const scalar TSafe = max(TValue, minTemperature_);
         const scalar theta = max(transport_.R().value()*TSafe, VSMALL);
+        const scalar invTwoTheta = 0.5/theta;
         scalar denominator = VSMALL;
 
-        forAll(xi_, dv)
+        if (nXiPerDim_ > 0 && xi_.size() == nXiPerDim_*nXiPerDim_*nXiPerDim_)
         {
-            values[dv] = Foam::exp(-magSqr(xi_[dv] - UValue)/(2.0*theta));
-            denominator += weights_[dv].value()*values[dv];
+            const label M = nXiPerDim_;
+            const label M2 = M*M;
+            scalarList ex(M), ey(M), ez(M);
+            for (label i = 0; i < M; ++i)
+            {
+                ex[i] = Foam::exp(-sqr(xi_[i*M2].x() - UValue.x())*invTwoTheta);
+                ey[i] = Foam::exp(-sqr(xi_[i*M].y() - UValue.y())*invTwoTheta);
+                ez[i] = Foam::exp(-sqr(xi_[i].z() - UValue.z())*invTwoTheta);
+            }
+            const scalar w0 = weights_[0].value();
+            label dv = 0;
+            for (label i = 0; i < M; ++i)
+            {
+                const scalar xiE = ex[i];
+                for (label j = 0; j < M; ++j)
+                {
+                    const scalar xyE = xiE*ey[j];
+                    for (label k = 0; k < M; ++k)
+                    {
+                        const scalar val = xyE*ez[k];
+                        values[dv++] = val;
+                        denominator += w0*val;
+                    }
+                }
+            }
+        }
+        else
+        {
+            forAll(xi_, dv)
+            {
+                values[dv] = Foam::exp(-magSqr(xi_[dv] - UValue)*invTwoTheta);
+                denominator += weights_[dv].value()*values[dv];
+            }
         }
 
+        const scalar scale = max(rhoValue, VSMALL)/denominator;
         forAll(xi_, dv)
         {
-            values[dv] = max(rhoValue, VSMALL)*values[dv]/denominator;
+            values[dv] *= scale;
         }
     }
 
@@ -859,14 +941,33 @@ class dvmKineticSolver
 
         label nRead = 0;
         List<bool> readDistribution(xi_.size(), false);
+        HashSet<word> existingFiles;
+        bool useDirScan = false;
+        if (Foam::fileHandler().type() == "uncollated")
+        {
+            const fileName dirPath = mesh_.time().timePath();
+            if (Foam::isDir(dirPath))
+            {
+                const fileNameList files = Foam::readDir(dirPath, fileName::FILE);
+                for (const fileName& fn : files)
+                {
+                    existingFiles.insert(fn.name());
+                }
+                useDirScan = true;
+            }
+        }
         forAll(xi_, dv)
         {
-            IOobject header
-            (
-                word("f_" + name(dv)), mesh_.time().timeName(), mesh_,
-                IOobject::READ_IF_PRESENT, IOobject::NO_WRITE, false
-            );
-            readDistribution[dv] = header.typeHeaderOk<volScalarField>(true);
+            const word fieldName("f_" + name(dv));
+            if (!useDirScan || existingFiles.found(fieldName))
+            {
+                IOobject header
+                (
+                    fieldName, mesh_.time().timeName(), mesh_,
+                    IOobject::READ_IF_PRESENT, IOobject::NO_WRITE, false
+                );
+                readDistribution[dv] = header.typeHeaderOk<volScalarField>(true);
+            }
             nRead += readDistribution[dv];
             f_.set
             (
@@ -875,10 +976,10 @@ class dvmKineticSolver
                 (
                     IOobject
                     (
-                        word("f_" + name(dv)),
+                        fieldName,
                         mesh_.time().timeName(),
                         mesh_,
-                        IOobject::READ_IF_PRESENT,
+                        readDistribution[dv] ? IOobject::MUST_READ : IOobject::NO_READ,
                         writeDistributions_
                       ? IOobject::AUTO_WRITE
                       : IOobject::NO_WRITE
@@ -937,14 +1038,37 @@ class dvmKineticSolver
             if (cache.rotated(p))
                 f_[dv].boundaryFieldRef().set(p,new gsisDVMPeriodicFvPatchScalarField
                     (mesh_.boundary()[p],f_[dv].internalField()));
+        if
+        (
+            batchedTransportEnabled_
+         && !cache.hasRotated()
+         && !mesh_.moving()
+         && !mesh_.topoChanging()
+        )
+        {
+            const scalar bTol =
+                dvmProperties_.lookupOrDefault<scalar>("batchedTransportTolerance", 1e-10);
+            const label bSweeps =
+                dvmProperties_.lookupOrDefault<label>("batchedTransportMaxSweeps", 64);
+            batchedTransport_.reset
+            (
+                new batchedDvmTransport(mesh_, xi_, bTol, bSweeps)
+            );
+        }
         correctDistributionBoundaryConditions();
     }
 
     void correctDistributionBoundaryConditions()
     {
         gsisScopedTimer timer(profileTimings_, boundarySeconds_);
-        dvmBoundaryCache::New(mesh_).synchronize(f_);
-        dvmBoundaryCache::New(mesh_).synchronizePeriodic(f_);
+        auto& cache = dvmBoundaryCache::New(mesh_);
+        cache.synchronize(f_);
+        cache.synchronizePeriodic(f_);
+        if (batchedTransport_.valid() && !cache.hasRotated())
+        {
+            batchedTransport_->correctBoundariesCoalesced(f_);
+            return;
+        }
         forAll(xi_, dv)
         {
             f_[dv].correctBoundaryConditions();
@@ -1209,6 +1333,7 @@ public:
             "conservativeCollisionCorrection", "fastSpectral", "tcheremissine",
             "velocitySpace", "boundaries", "writeDistributions",
             "profileTimings", "batchEquilibrium", "fusedMoments",
+            "batchedTransport", "batchedTransportTolerance", "batchedTransportMaxSweeps",
             "minTemperature", "minDistribution",
             "collisionPositivityCorrection", "conservativeProjectionCorrection",
             "projectionSafetyFactor", "projectionMomentTolerance"
@@ -1216,7 +1341,9 @@ public:
         batchEquilibrium_ =
             dvmProperties_.lookupOrDefault<Switch>("batchEquilibrium", true);
         fusedMoments_ =
-            dvmProperties_.lookupOrDefault<Switch>("fusedMoments", false);
+            dvmProperties_.lookupOrDefault<Switch>("fusedMoments", true);
+        batchedTransportEnabled_ =
+            dvmProperties_.lookupOrDefault<Switch>("batchedTransport", true);
         profileTimings_ =
             dvmProperties_.lookupOrDefault<Switch>("profileTimings", false);
         if
@@ -1566,7 +1693,7 @@ public:
             );
             if (batchEquilibrium_)
             {
-                equilibria = batchedCollisionEquilibria();
+                equilibria = batchedCollisionEquilibria(conservativeCollisionCorrection_);
             }
             else if (conservativeCollisionCorrection_)
             {
@@ -1576,32 +1703,90 @@ public:
                     const volScalarField eq(collisionEquilibrium(dv));
                     equilibria[dv] = eq.primitiveField();
                 }
-            }
-            for (label celli = 0; conservativeCollisionCorrection_ && celli < rho_.size(); ++celli)
-            {
-                scalarList values(xi_.size());
-                forAll(xi_, dv) values[dv] = equilibria[dv][celli];
-                scalar error = GREAT;
-                label activations = 0;
-                if
-                (
-                    !projectCellMoments
-                    (
-                        values, rho_[celli], U_[celli], T_[celli],
-                        activations, error
-                    )
-                )
+                for (label celli = 0; celli < rho_.size(); ++celli)
                 {
-                    FatalErrorInFunction
-                        << "Conservative relaxation equilibrium is not "
-                        << "realizable in cell " << celli
-                        << "; refine/expand velocitySpace." << exit(FatalError);
+                    scalarList values(xi_.size());
+                    forAll(xi_, dv) values[dv] = equilibria[dv][celli];
+                    scalar error = GREAT;
+                    label activations = 0;
+                    if
+                    (
+                        !projectCellMoments
+                        (
+                            values, rho_[celli], U_[celli], T_[celli],
+                            activations, error
+                        )
+                    )
+                    {
+                        FatalErrorInFunction
+                            << "Conservative relaxation equilibrium is not "
+                            << "realizable in cell " << celli
+                            << "; refine/expand velocitySpace." << exit(FatalError);
+                    }
+                    forAll(xi_, dv) equilibria[dv][celli] = values[dv];
                 }
-                forAll(xi_, dv) equilibria[dv][celli] = values[dv];
             }
         }
         equilibriumTimer.stop();
 
+        const bool useBatchedTransport =
+            type() == "DVM"
+         && batchedTransport_.valid()
+         && !dvmBoundaryCache::New(mesh_).hasRotated()
+         && batchedTransport_->canUseForField(f_[0]);
+
+        if (useBatchedTransport)
+        {
+            List<scalarField> rhsSources;
+            scalarField invTau;
+            const scalarField* invTauPtr = nullptr;
+
+            if (collisionOperator_ == "relaxation")
+            {
+                invTau.setSize(mesh_.nCells());
+                const scalarField& tauCells = tau.primitiveField();
+                forAll(invTau, c)
+                {
+                    if (tauCells[c] <= 0)
+                        FatalErrorInFunction << "Nonpositive collision time" << exit(FatalError);
+                    invTau[c] = 1.0/tauCells[c];
+                }
+                invTauPtr = &invTau;
+
+                if (batchEquilibrium_ || conservativeCollisionCorrection_)
+                {
+                    rhsSources.transfer(equilibria);
+                    forAll(xi_, dv)
+                    {
+                        scalarField& dst = rhsSources[dv];
+                        forAll(dst, c) dst[c] *= invTau[c];
+                    }
+                }
+                else
+                {
+                    rhsSources.setSize(xi_.size());
+                    forAll(xi_, dv)
+                    {
+                        gsisScopedTimer timer(profileTimings_, equilibriumSeconds_);
+                        const volScalarField eq(collisionEquilibrium(dv));
+                        rhsSources[dv] = eq.primitiveField()*invTau;
+                    }
+                }
+            }
+            else
+            {
+                rhsSources.transfer(collisionSources);
+            }
+
+            FixedList<scalar, 2> maxima;
+            {
+                gsisScopedTimer timer(profileTimings_, transportSeconds_);
+                maxima = batchedTransport_->solveAll(f_, rhsSources, invTauPtr, iterationStart_);
+            }
+            maxChange = maxima[0];
+            maxValue = maxima[1];
+        }
+        else
         forAll(xi_, dv)
         {
             const scalarField fOld(f_[dv].primitiveField());
@@ -2054,104 +2239,172 @@ public:
 
         scalarList Mnew;
         scalarList Mold;
+        const label nDV = xi_.size();
+        const label nCells = rhoFeedbackCells.size();
+        const label tileSize = 16;
+        List<scalarList> tile(tileSize);
+        for (label b = 0; b < tileSize; ++b) tile[b].setSize(nDV);
+        scalarField tileWeight(tileSize, 0.0);
 
-        forAll(rhoFeedbackCells, celli)
+        for (label c0 = 0; c0 < nCells; c0 += tileSize)
         {
-            const scalar localWeight =
-                macroWallMask_[celli] ? scalar(0) : omegaProjection;
+            const label bCount = min(tileSize, nCells - c0);
+            bool anyActive = false;
 
-
-
-            rhoFeedback.primitiveFieldRef()[celli] =
-                (1.0 - localWeight)*rhoMomentCells[celli]
-              + localWeight*rhoMacro.primitiveField()[celli];
-
-            const scalar rhoNew = rhoFeedbackCells[celli];
-            const vector momentumNew =
-                (1.0 - localWeight)*rhoMomentCells[celli]*UMomentCells[celli]
-              + localWeight*rhoMacro.primitiveField()[celli]
-               *UMacro.primitiveField()[celli];
-            const scalar energyNew =
-                (1.0 - localWeight)*rhoMomentCells[celli]
-               *(
-                    transport_.Cv().value()*TMomentCells[celli]
-                  + 0.5*magSqr(UMomentCells[celli])
-                )
-              + localWeight*rhoMacro.primitiveField()[celli]
-               *(
-                    transport_.Cv().value()*TMacro.primitiveField()[celli]
-                  + 0.5*magSqr(UMacro.primitiveField()[celli])
-                );
-            UFeedback.primitiveFieldRef()[celli] = momentumNew/rhoNew;
-            TFeedback.primitiveFieldRef()[celli] =
-                (energyNew/rhoNew - 0.5*magSqr(UFeedbackCells[celli]))
-               /transport_.Cv().value();
-
-            if (localWeight == 0.0)
+            for (label b = 0; b < bCount; ++b)
             {
-                continue;
-            }
+                const label celli = c0 + b;
+                const scalar localWeight =
+                    macroWallMask_[celli] ? scalar(0) : omegaProjection;
+                tileWeight[b] = localWeight;
 
-            fillCellMaxwellian
-            (
-                rhoFeedbackCells[celli],
-                UFeedbackCells[celli],
-                TFeedbackCells[celli],
-                Mnew
-            );
+                rhoFeedback.primitiveFieldRef()[celli] =
+                    (1.0 - localWeight)*rhoMomentCells[celli]
+                  + localWeight*rhoMacro.primitiveField()[celli];
 
-            fillCellMaxwellian
-            (
-                rhoMomentCells[celli],
-                UMomentCells[celli],
-                TMomentCells[celli],
-                Mold
-            );
+                const scalar rhoNew = rhoFeedbackCells[celli];
+                const vector momentumNew =
+                    (1.0 - localWeight)*rhoMomentCells[celli]*UMomentCells[celli]
+                  + localWeight*rhoMacro.primitiveField()[celli]
+                   *UMacro.primitiveField()[celli];
+                const scalar energyNew =
+                    (1.0 - localWeight)*rhoMomentCells[celli]
+                   *(
+                        transport_.Cv().value()*TMomentCells[celli]
+                      + 0.5*magSqr(UMomentCells[celli])
+                    )
+                  + localWeight*rhoMacro.primitiveField()[celli]
+                   *(
+                        transport_.Cv().value()*TMacro.primitiveField()[celli]
+                      + 0.5*magSqr(UMacro.primitiveField()[celli])
+                    );
+                UFeedback.primitiveFieldRef()[celli] = momentumNew/rhoNew;
+                TFeedback.primitiveFieldRef()[celli] =
+                    (energyNew/rhoNew - 0.5*magSqr(UFeedbackCells[celli]))
+                   /transport_.Cv().value();
 
-            scalar limiter = 1.0;
-
-            forAll(xi_, dv)
-            {
-                const scalar fValue = f_[dv].primitiveField()[celli];
-                const scalar delta = Mnew[dv] - Mold[dv];
-
-                if
-                (
-                    delta < 0.0
-                 && fValue + delta < minDistribution_
-                )
+                if (localWeight != 0.0 || conservativeProjectionCorrection_)
                 {
-                    const scalar localLimiter =
-                        projectionSafetyFactor_
-                       *max((fValue - minDistribution_)/(-delta), 0.0);
-
-                    limiter =
-                        min(limiter, min(max(localLimiter, 0.0), 1.0));
-
-                    ++projectionLimitedEntries_;
+                    anyActive = true;
                 }
             }
 
-            if (limiter < 1.0 - SMALL)
+            if (!anyActive) continue;
+
+            for (label dv = 0; dv < nDV; ++dv)
             {
-                ++projectionLimitedCells_;
+                const scalar* src = f_[dv].primitiveField().cdata() + c0;
+                for (label b = 0; b < bCount; ++b)
+                {
+                    tile[b][dv] = src[b];
+                }
             }
 
-            forAll(xi_, dv)
+            for (label b = 0; b < bCount; ++b)
             {
-                scalarField& fCells = f_[dv].primitiveFieldRef();
-                fCells[celli] += limiter*(Mnew[dv] - Mold[dv]);
+                const label celli = c0 + b;
+                const scalar localWeight = tileWeight[b];
+                if (localWeight == 0.0 && !conservativeProjectionCorrection_)
+                {
+                    continue;
+                }
+
+                scalarList& cellValues = tile[b];
+
+                if (localWeight != 0.0)
+                {
+                    fillCellMaxwellian
+                    (
+                        rhoFeedbackCells[celli],
+                        UFeedbackCells[celli],
+                        TFeedbackCells[celli],
+                        Mnew
+                    );
+
+                    fillCellMaxwellian
+                    (
+                        rhoMomentCells[celli],
+                        UMomentCells[celli],
+                        TMomentCells[celli],
+                        Mold
+                    );
+
+                    scalar limiter = 1.0;
+
+                    for (label dv = 0; dv < nDV; ++dv)
+                    {
+                        const scalar fValue = cellValues[dv];
+                        const scalar delta = Mnew[dv] - Mold[dv];
+
+                        if
+                        (
+                            delta < 0.0
+                         && fValue + delta < minDistribution_
+                        )
+                        {
+                            const scalar localLimiter =
+                                projectionSafetyFactor_
+                               *max((fValue - minDistribution_)/(-delta), 0.0);
+
+                            limiter =
+                                min(limiter, min(max(localLimiter, 0.0), 1.0));
+
+                            ++projectionLimitedEntries_;
+                        }
+                    }
+
+                    if (limiter < 1.0 - SMALL)
+                    {
+                        ++projectionLimitedCells_;
+                    }
+
+                    for (label dv = 0; dv < nDV; ++dv)
+                    {
+                        cellValues[dv] += limiter*(Mnew[dv] - Mold[dv]);
+                    }
+                }
+
+                if (conservativeProjectionCorrection_)
+                {
+                    scalar error = GREAT;
+                    if
+                    (
+                        !projectCellMoments
+                        (
+                            cellValues,
+                            rhoFeedbackCells[celli],
+                            UFeedbackCells[celli],
+                            TFeedbackCells[celli],
+                            projectionLimitedEntries_,
+                            error
+                        )
+                    )
+                    {
+                        ++projectionFailedCells_;
+                        FatalErrorInFunction
+                            << "Positive five-moment projection failed in cell "
+                            << celli << ", normalized error=" << error
+                            << ". Target moments may be unrealizable on this velocity "
+                            << "grid. Expand/refine velocitySpace or reduce feedback."
+                            << exit(FatalError);
+                    }
+                    maxProjectionMomentDrift_ = max(maxProjectionMomentDrift_, error);
+                }
+            }
+
+            for (label dv = 0; dv < nDV; ++dv)
+            {
+                scalar* dst = f_[dv].primitiveFieldRef().data() + c0;
+                for (label b = 0; b < bCount; ++b)
+                {
+                    dst[b] = tile[b][dv];
+                }
             }
         }
 
         if (conservativeProjectionCorrection_)
         {
-            conservativeProjectionCorrection
-            (
-                rhoFeedback,
-                UFeedback,
-                TFeedback
-            );
+            reduce(maxProjectionMomentDrift_, maxOp<scalar>());
         }
 
         correctDistributionBoundaryConditions();

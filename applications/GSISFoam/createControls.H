@@ -109,13 +109,6 @@ if (macroWallLayers && macroWallCells.size()==mesh.nCells())
 if (macroWallLayers)
     Info<< "Macro domain excludes " << macroWallLayers << " wall layers ("
         << macroWallCells.size() << " cells); molecular equations remain active there" << nl;
-const auto maxMacroBalance=[&](const scalarField& values)
-{
-    if (!macroWallLayers) return gMax(values);
-    scalar result=0;
-    forAll(values,c) if (!macroWallMask[c]) result=max(result,values[c]);
-    return result;
-};
 
 word densityPropertiesName
 (

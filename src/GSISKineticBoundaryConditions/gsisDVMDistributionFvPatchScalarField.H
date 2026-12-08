@@ -9,8 +9,6 @@
 namespace Foam
 {
 
-// Incoming molecular characteristics use wall/reservoir data. Outgoing
-// characteristics take their state from the adjacent interior distribution.
 class gsisDVMDistributionFvPatchScalarField
 :
     public mixedFvPatchScalarField
@@ -31,6 +29,25 @@ class gsisDVMDistributionFvPatchScalarField
     mutable scalar minTemperature_;
     mutable scalar minDistribution_;
     mutable dvmBoundaryCache* cache_=nullptr;
+    mutable label dv_=-1;
+    mutable bool isSymmetry_=false;
+    mutable bool isWall_=false;
+    mutable bool isFarField_=false;
+    mutable bool isOutlet_=false;
+    mutable bool hasWallState_=false;
+    mutable bool hasWallU_=false;
+    mutable bool hasWallT_=false;
+    mutable bool isDiffuseWall_=true;
+    mutable vector wallU_=vector::zero;
+    mutable scalar wallT_=0;
+    mutable word thermalType_="isothermal";
+    mutable scalar heatIntoGas_=0;
+    mutable dictionary configuredWallDict_;
+    mutable bool prescribedFarField_=false;
+    mutable bool hasFarStateComplete_=false;
+    mutable scalar farRho_=0;
+    mutable vector farU_=vector::zero;
+    mutable scalar farT_=0;
     const List<vector>& xi() const { return cache_->xi(); }
     const scalarList& weights() const { return cache_->weights(); }
 

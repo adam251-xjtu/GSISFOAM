@@ -8,13 +8,37 @@ if (macroSolve)
     const scalar dt = steadyGSIS
         ? GSISDict.lookupOrDefault<scalar>("steadyResidualTimeScale",1)
         : runTime.deltaTValue();
-    const scalar rhoScale = max(gMax(rho.primitiveField()), VSMALL);
-    const scalar speedScale = max
-    (
-        gMax(mag(U.primitiveField())),
-        macroResidualVelocityScale>0 ? macroResidualVelocityScale : Foam::sqrt(R.value()*gMax(T.primitiveField()))
-    );
-    const scalar energyScale = max(gMax(mag(rhoE.primitiveField())), VSMALL);
+    const auto localMaxMacroBalance = [&](const scalarField& values)
+    {
+        scalar result = 0.0;
+        if (!macroWallLayers)
+        {
+            forAll(values, c) result = max(result, values[c]);
+        }
+        else
+        {
+            forAll(values, c)
+            {
+                if (!macroWallMask[c]) result = max(result, values[c]);
+            }
+        }
+        return result;
+    };
+
+    FixedList<scalar, 7> balRed(0.0);
+    {
+        const scalarField& rCur = rho.primitiveField();
+        const vectorField& uCur = U.primitiveField();
+        const scalarField& tCur = T.primitiveField();
+        const scalarField& eCur = rhoE.primitiveField();
+        forAll(rCur, c)
+        {
+            balRed[0] = max(balRed[0], rCur[c]);
+            balRed[1] = max(balRed[1], mag(uCur[c]));
+            balRed[2] = max(balRed[2], tCur[c]);
+            balRed[3] = max(balRed[3], mag(eCur[c]));
+        }
+    }
 
     surfaceScalarField checkMassFlux(rhoPhi);
     surfaceVectorField checkMomentumFlux
@@ -42,12 +66,7 @@ if (macroSolve)
     if (solveMass)
     {
         volScalarField balance(fvc::ddt(rho) + fvc::div(checkMassFlux));
-        massBalanceValue=dt*maxMacroBalance(mag(balance.primitiveField()))/rhoScale;
-        macroBalanceResidualValue = max
-        (
-            macroBalanceResidualValue,
-            dt*maxMacroBalance(mag(balance.primitiveField()))/rhoScale
-        );
+        balRed[4] = localMaxMacroBalance(mag(balance.primitiveField()));
     }
     if (solveMomentum)
     {
@@ -56,13 +75,7 @@ if (macroSolve)
             fvc::ddt(rho, U) + fvc::div(checkMomentumFlux)
           + fvc::div(sigmaTotal) + fvc::div(compactStressCorr) - bodyForce
         );
-
-        momentumBalanceValue=dt*maxMacroBalance(mag(balance.primitiveField()))/(rhoScale*speedScale);
-        macroBalanceResidualValue = max
-        (
-            macroBalanceResidualValue,
-            dt*maxMacroBalance(mag(balance.primitiveField()))/(rhoScale*speedScale)
-        );
+        balRed[5] = localMaxMacroBalance(mag(balance.primitiveField()));
     }
     if (solveEnergy)
     {
@@ -77,12 +90,35 @@ if (macroSolve)
             fvc::ddt(rhoE) + fvc::div(checkEnergyFlux)
           + fvc::div(diffusiveEnergyFlux) - bodyEnergySource
         );
-        energyBalanceValue=dt*maxMacroBalance(mag(balance.primitiveField()))/energyScale;
-        macroBalanceResidualValue = max
-        (
-            macroBalanceResidualValue,
-            dt*maxMacroBalance(mag(balance.primitiveField()))/energyScale
-        );
+        balRed[6] = localMaxMacroBalance(mag(balance.primitiveField()));
+    }
+
+    reduce(balRed, maxOp<scalar>());
+
+    const scalar rhoScale = max(balRed[0], VSMALL);
+    const scalar speedScale = max
+    (
+        balRed[1],
+        macroResidualVelocityScale > 0
+      ? macroResidualVelocityScale
+      : Foam::sqrt(R.value()*balRed[2])
+    );
+    const scalar energyScale = max(balRed[3], VSMALL);
+
+    if (solveMass)
+    {
+        massBalanceValue = dt*balRed[4]/rhoScale;
+        macroBalanceResidualValue = max(macroBalanceResidualValue, massBalanceValue);
+    }
+    if (solveMomentum)
+    {
+        momentumBalanceValue = dt*balRed[5]/(rhoScale*speedScale);
+        macroBalanceResidualValue = max(macroBalanceResidualValue, momentumBalanceValue);
+    }
+    if (solveEnergy)
+    {
+        energyBalanceValue = dt*balRed[6]/energyScale;
+        macroBalanceResidualValue = max(macroBalanceResidualValue, energyBalanceValue);
     }
 }
 

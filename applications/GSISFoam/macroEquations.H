@@ -1,16 +1,22 @@
 // Freeze only the kinetic HoTs during the macro inner loop.
 #include "updateSyntheticFluxes.H"
 
-const surfaceScalarField macroAcousticDiffusivity
+surfaceScalarField macroAcousticDiffusivity
 (
     IOobject
     (
         "macroAcousticDiffusivity", runTime.timeName(), mesh,
         IOobject::NO_READ, IOobject::NO_WRITE, false
     ),
-    (implicitMacro ? macroAcousticCoefficient : 0)
-   *sqrt((gsisTransport.Cp()/Cv)*R*fvc::interpolate(T))/mesh.deltaCoeffs()
+    mesh,
+    dimensionedScalar("zeroAcoustic", dimArea/dimTime, 0)
 );
+if (implicitMacro && macroAcousticCoefficient > 0)
+{
+    macroAcousticDiffusivity =
+        macroAcousticCoefficient
+       *sqrt((gsisTransport.Cp()/Cv)*R*fvc::interpolate(T))/mesh.deltaCoeffs();
+}
 
 if (densityBasedMacro)
 {

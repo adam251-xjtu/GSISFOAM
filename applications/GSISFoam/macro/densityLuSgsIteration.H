@@ -13,7 +13,6 @@ namespace Foam
 class densityLuSgsIteration
 {
 public:
-    // Ordering: density, three momentum components, total energy density.
     using state = FixedList<scalar,5>;
 
     static state eulerJacobianAction
@@ -40,8 +39,28 @@ private:
     wordList patchTypes_;
     labelList facePatch_, faceLocal_;
     boolList fixedCells_;
+    mutable label limitedCount_ = 0;
+    mutable scalar minLimitedStep_ = 1.0;
 
 public:
+    void resetDiagnostics() const
+    {
+        limitedCount_ = 0;
+        minLimitedStep_ = relaxation_;
+    }
+
+    void reportDiagnostics() const
+    {
+        label totalLimited = limitedCount_;
+        reduce(totalLimited, sumOp<label>());
+        if (totalLimited)
+        {
+            scalar globalMinStep = minLimitedStep_;
+            reduce(globalMinStep, minOp<scalar>());
+            Info<< "LU-SGS positivity damping: cells=" << totalLimited
+                << ", minimum step=" << globalMinStep << nl;
+        }
+    }
     densityLuSgsIteration
     (
         const fvMesh& mesh, const gsisTransportModel& transport,
@@ -158,17 +177,22 @@ public:
                 for (direction d=0;d<3;++d) rhs[c][d+1]=momentumResidual[c][d];
             if (solveEnergy) rhs[c][4]=energyResidual[c];
         }
-        const IOobject drIO("luSgsDeltaRho",mesh_.time().timeName(),mesh_,
-                            IOobject::NO_READ,IOobject::NO_WRITE,false);
-        const IOobject dmIO("luSgsDeltaMomentum",mesh_.time().timeName(),mesh_,
-                            IOobject::NO_READ,IOobject::NO_WRITE,false);
-        const IOobject deIO("luSgsDeltaEnergy",mesh_.time().timeName(),mesh_,
-                            IOobject::NO_READ,IOobject::NO_WRITE,false);
-        volScalarField dr(drIO,mesh_,dimensionedScalar("zero",rho.dimensions(),0),patchTypes_);
-        volVectorField dm(dmIO,mesh_,dimensionedVector("zero",(rho*U)().dimensions(),vector::zero),patchTypes_);
-        volScalarField de(deIO,mesh_,dimensionedScalar("zero",rhoE.dimensions(),0),patchTypes_);
+        autoPtr<volScalarField> drPtr, dePtr;
+        autoPtr<volVectorField> dmPtr;
         List<scalarField> ghostDr(mesh_.boundary().size()),ghostDe(mesh_.boundary().size());
         List<vectorField> ghostDm(mesh_.boundary().size());
+        if (sweeps_>1)
+        {
+            const IOobject drIO("luSgsDeltaRho",mesh_.time().timeName(),mesh_,
+                                IOobject::NO_READ,IOobject::NO_WRITE,false);
+            const IOobject dmIO("luSgsDeltaMomentum",mesh_.time().timeName(),mesh_,
+                                IOobject::NO_READ,IOobject::NO_WRITE,false);
+            const IOobject deIO("luSgsDeltaEnergy",mesh_.time().timeName(),mesh_,
+                                IOobject::NO_READ,IOobject::NO_WRITE,false);
+            drPtr.reset(new volScalarField(drIO,mesh_,dimensionedScalar("zero",rho.dimensions(),0),patchTypes_));
+            dmPtr.reset(new volVectorField(dmIO,mesh_,dimensionedVector("zero",(rho*U)().dimensions(),vector::zero),patchTypes_));
+            dePtr.reset(new volScalarField(deIO,mesh_,dimensionedScalar("zero",rhoE.dimensions(),0),patchTypes_));
+        }
         const auto offDiagonal=[&](label c,label f,const state& value)
         {
             scalar density,energy,area;
@@ -194,40 +218,46 @@ public:
         };
         for (label sweep=0;sweep<sweeps_;++sweep)
         {
-            forAll(delta,c)
-            {
-                dr[c]=delta[c][0];dm[c]=vector(delta[c][1],delta[c][2],delta[c][3]);
-                de[c]=delta[c][4];
-            }
-            dr.correctBoundaryConditions();dm.correctBoundaryConditions();de.correctBoundaryConditions();
-            forAll(mesh_.boundary(),p) if (mesh_.boundary()[p].coupled())
-            {
-                ghostDr[p]=dr.boundaryField()[p].patchNeighbourField();
-                ghostDm[p]=dm.boundaryField()[p].patchNeighbourField();
-                ghostDe[p]=de.boundaryField()[p].patchNeighbourField();
-            }
             List<state> linearResidual(rhs);
-            forAll(delta,c)
+            if (sweep>0)
             {
-                if (fixedCells_[c])
+                volScalarField& dr=drPtr();
+                volVectorField& dm=dmPtr();
+                volScalarField& de=dePtr();
+                forAll(delta,c)
                 {
-                    linearResidual[c]=state(0.0);
-                    continue;
+                    dr[c]=delta[c][0];dm[c]=vector(delta[c][1],delta[c][2],delta[c][3]);
+                    de[c]=delta[c][4];
                 }
-                for (label k=0;k<5;++k) linearResidual[c][k]-=diagonal[c]*delta[c][k];
-                for (label f:mesh_.cells()[c])
+                dr.correctBoundaryConditions();dm.correctBoundaryConditions();de.correctBoundaryConditions();
+                forAll(mesh_.boundary(),p) if (mesh_.boundary()[p].coupled())
                 {
-                    state other(0.0);
-                    if (f<internal) other=delta[owner[f]==c ? neighbour[f]:owner[f]];
-                    else
+                    ghostDr[p]=dr.boundaryField()[p].patchNeighbourField();
+                    ghostDm[p]=dm.boundaryField()[p].patchNeighbourField();
+                    ghostDe[p]=de.boundaryField()[p].patchNeighbourField();
+                }
+                forAll(delta,c)
+                {
+                    if (fixedCells_[c])
                     {
-                        const label p=facePatch_[f],pf=faceLocal_[f];
-                        if (!mesh_.boundary()[p].coupled()) continue;
-                        const vector m=ghostDm[p][pf];
-                        other=state{ghostDr[p][pf],m.x(),m.y(),m.z(),ghostDe[p][pf]};
+                        linearResidual[c]=state(0.0);
+                        continue;
                     }
-                    const state product=offDiagonal(c,f,other);
-                    for (label k=0;k<5;++k) linearResidual[c][k]-=product[k];
+                    for (label k=0;k<5;++k) linearResidual[c][k]-=diagonal[c]*delta[c][k];
+                    for (label f:mesh_.cells()[c])
+                    {
+                        state other(0.0);
+                        if (f<internal) other=delta[owner[f]==c ? neighbour[f]:owner[f]];
+                        else
+                        {
+                            const label p=facePatch_[f],pf=faceLocal_[f];
+                            if (!mesh_.boundary()[p].coupled()) continue;
+                            const vector m=ghostDm[p][pf];
+                            other=state{ghostDr[p][pf],m.x(),m.y(),m.z(),ghostDe[p][pf]};
+                        }
+                        const state product=offDiagonal(c,f,other);
+                        for (label k=0;k<5;++k) linearResidual[c][k]-=product[k];
+                    }
                 }
             }
             for (label c=0;c<count;++c)
@@ -295,9 +325,11 @@ public:
             minimumStep=min(minimumStep,step);
             rho[c]=r;U[c]=m/r;rhoE[c]=e;T[c]=t;
         }
-        reduce(limited,sumOp<label>());reduce(minimumStep,minOp<scalar>());
-        if (limited) Info<< "LU-SGS positivity damping: cells=" << limited
-            << ", minimum step=" << minimumStep << nl;
+        if (limited)
+        {
+            limitedCount_ += limited;
+            minLimitedStep_ = min(minLimitedStep_, minimumStep);
+        }
     }
 };
 
