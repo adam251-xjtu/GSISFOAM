@@ -63,6 +63,7 @@ void dvmBoundaryCache::storeWall
     if (!std::isfinite(state.rho) || !std::isfinite(state.T) || state.rho<=0 || state.T<=0)
         FatalErrorInFunction << "Nonpositive Eq. (39) wall prediction. Reduce macro "
             << "relaxation/projection weight." << exit(FatalError);
+    std::unique_lock<std::shared_mutex> lock(cacheMutex_);
     wallRho_.boundaryFieldRef()[p][f]=state.rho;
     wallT_.boundaryFieldRef()[p][f]=state.T;
     predictedWall_[p][f]=predicted;
@@ -70,10 +71,12 @@ void dvmBoundaryCache::storeWall
 }
 dvmDiffuseWallState dvmBoundaryCache::wallState(label p,label f) const
 {
+    std::shared_lock<std::shared_mutex> lock(cacheMutex_);
     return {wallRho_.boundaryField()[p][f],wallT_.boundaryField()[p][f]};
 }
 void dvmBoundaryCache::clearWallPredictions()
 {
+    std::unique_lock<std::shared_mutex> lock(cacheMutex_);
     forAll(predictedWall_,p)
     {
         predictedWall_[p]=false;
@@ -88,14 +91,28 @@ scalar dvmBoundaryCache::scatteredValue
 {
     if (!synchronized_ || !scatteredPatch_[p])
         FatalErrorInFunction << "CLL wall snapshot was not initialized." << exit(FatalError);
+    {
+        std::shared_lock<std::shared_mutex> lock(cacheMutex_);
+        if (scatteringValid_[p][f])
+        {
+            return scatteringValues_[p][f][dv];
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(cacheMutex_);
     if (!scatteringValid_[p][f])
     {
-        const bool predicted=wallPrediction(p,f);
-        const scalar guess=predicted ? wallState(p,f).T : T;
+        const bool predicted=predictedWall_[p][f];
+        const scalar guess=predicted ? wallT_.boundaryField()[p][f] : T;
         const auto result=cll_->wall(wallSnapshot_[p][f],mesh_.boundary()[p].nf()()[f],
             U,guess,R,state,minT,predicted);
         scatteringValues_[p][f]=result.incoming;
-        storeWall(p,f,{result.effectiveDensity,result.temperature},predicted);
+        if (!std::isfinite(result.effectiveDensity) || !std::isfinite(result.temperature)
+            || result.effectiveDensity<=0 || result.temperature<=0)
+            FatalErrorInFunction << "Nonpositive CLL wall state." << exit(FatalError);
+        wallRho_.boundaryFieldRef()[p][f]=result.effectiveDensity;
+        wallT_.boundaryFieldRef()[p][f]=result.temperature;
+        predictedWall_[p][f]=predicted;
+        wallStateValid_[p][f]=true;
         scatteringValid_[p][f]=true;
     }
     return scatteringValues_[p][f][dv];
@@ -111,8 +128,17 @@ void dvmBoundaryCache::synchronize(const PtrList<volScalarField>& fields)
 {
     if (fields.size()!=xi_.size())
         FatalErrorInFunction << "DVM boundary velocity table mismatch" << exit(FatalError);
+    // Bound shape cache safely on main thread before any parallel boundary evaluation.
+    if (shapes_.size()>=256)
+    {
+        shapes_.clear();
+        ++shapesVersion_;
+    }
     outgoingMass_.setSize(mesh_.boundary().size());
     outgoingEnergy_.setSize(mesh_.boundary().size());
+    auto& pool = gsisThreadPool::instance();
+    const label nThreads = pool.nThreads();
+    const label nDV = xi_.size();
     forAll(mesh_.boundary(),p)
     {
         const auto& patch=mesh_.boundary()[p];
@@ -128,25 +154,68 @@ void dvmBoundaryCache::synchronize(const PtrList<volScalarField>& fields)
             scatteringValid_[p]=false;
             forAll(patch,f)
             {
-                wallSnapshot_[p][f].setSize(xi_.size());
-                forAll(xi_,dv) wallSnapshot_[p][f][dv]=fields[dv][patch.faceCells()[f]];
+                wallSnapshot_[p][f].setSize(nDV);
+                for (label dv=0; dv<nDV; ++dv) wallSnapshot_[p][f][dv]=fields[dv][patch.faceCells()[f]];
             }
         }
         const vectorField normal(patch.nf());
         const labelUList& faceCells=patch.faceCells();
-        forAll(xi_,dv)
+        const label nFaces=patch.size();
+        if (nThreads <= 1 || nDV < 64)
         {
-            const scalarField& fCells=fields[dv].primitiveField();
-            const scalar w=weights_[dv];
-            const scalar eHalf=0.5*magSqr(xi_[dv]);
-            forAll(patch,f)
+            for (label dv=0; dv<nDV; ++dv)
             {
-                const scalar vn=xi_[dv]&normal[f];
-                if (vn>0)
+                const scalarField& fCells=fields[dv].primitiveField();
+                const scalar w=weights_[dv];
+                const scalar eHalf=0.5*magSqr(xi_[dv]);
+                for (label f=0; f<nFaces; ++f)
                 {
-                    const scalar flux=w*vn*fCells[faceCells[f]];
-                    outgoingMass_[p][f]+=flux;
-                    outgoingEnergy_[p][f]+=eHalf*flux;
+                    const scalar vn=xi_[dv]&normal[f];
+                    if (vn>0)
+                    {
+                        const scalar flux=w*vn*fCells[faceCells[f]];
+                        outgoingMass_[p][f]+=flux;
+                        outgoingEnergy_[p][f]+=eHalf*flux;
+                    }
+                }
+            }
+        }
+        else
+        {
+            List<scalarField> tMass(nThreads, scalarField(nFaces, 0.0));
+            List<scalarField> tEnergy(nThreads, scalarField(nFaces, 0.0));
+            pool.parallelFor
+            (
+                0, nDV, 32,
+                [&](const label tid, const label dv0, const label dv1)
+                {
+                    scalarField& lm = tMass[tid];
+                    scalarField& le = tEnergy[tid];
+                    for (label dv = dv0; dv < dv1; ++dv)
+                    {
+                        const scalarField& fCells = fields[dv].primitiveField();
+                        const scalar w = weights_[dv];
+                        const scalar eHalf = 0.5*magSqr(xi_[dv]);
+                        const vector& xiDv = xi_[dv];
+                        for (label f = 0; f < nFaces; ++f)
+                        {
+                            const scalar vn = xiDv & normal[f];
+                            if (vn > 0)
+                            {
+                                const scalar flux = w*vn*fCells[faceCells[f]];
+                                lm[f] += flux;
+                                le[f] += eHalf*flux;
+                            }
+                        }
+                    }
+                }
+            );
+            for (label tid = 0; tid < nThreads; ++tid)
+            {
+                for (label f = 0; f < nFaces; ++f)
+                {
+                    outgoingMass_[p][f] += tMass[tid][f];
+                    outgoingEnergy_[p][f] += tEnergy[tid][f];
                 }
             }
         }
@@ -187,19 +256,47 @@ const dvmBoundaryCache::Shape& dvmBoundaryCache::shape
 (const vector& n,const vector& U,scalar T,scalar R) const
 {
     const std::array<scalar,8> key{n.x(),n.y(),n.z(),U.x(),U.y(),U.z(),T,R};
-    const auto found=shapes_.find(key);
-    if (found!=shapes_.end()) return found->second;
-    // Bound storage for time-varying wall/far-field states.
-    if (shapes_.size()>=128) shapes_.clear();
-    Shape value; value.values.setSize(xi_.size());
-    forAll(xi_,i)
+    struct LocalShapeEntry
     {
-        value.values[i]=std::exp(-magSqr(xi_[i]-U)/(2*max(R*T,VSMALL)));
-        const scalar wf=weights_[i]*value.values[i];
-        value.normalizer+=wf;
-        value.incoming+=min(xi_[i]&n,scalar(0))*wf;
+        const dvmBoundaryCache* owner = nullptr;
+        uint64_t version = 0;
+        std::array<scalar,8> key{};
+        const Shape* ptr = nullptr;
+    };
+    thread_local LocalShapeEntry tlsCache[8];
+    thread_local unsigned tlsNext = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        const LocalShapeEntry& e = tlsCache[i];
+        if (e.owner == this && e.version == shapesVersion_ && e.key == key && e.ptr)
+        {
+            return *e.ptr;
+        }
     }
-    return shapes_.emplace(key,std::move(value)).first->second;
+
+    const Shape* resultPtr = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(cacheMutex_);
+        const auto found=shapes_.find(key);
+        if (found!=shapes_.end()) resultPtr = &found->second;
+    }
+    if (!resultPtr)
+    {
+        Shape value; value.values.setSize(xi_.size());
+        forAll(xi_,i)
+        {
+            value.values[i]=std::exp(-magSqr(xi_[i]-U)/(2*max(R*T,VSMALL)));
+            const scalar wf=weights_[i]*value.values[i];
+            value.normalizer+=wf;
+            value.incoming+=min(xi_[i]&n,scalar(0))*wf;
+        }
+        std::unique_lock<std::shared_mutex> lock(cacheMutex_);
+        resultPtr = &shapes_.emplace(key,std::move(value)).first->second;
+    }
+
+    tlsCache[tlsNext & 7u] = LocalShapeEntry{this, shapesVersion_, key, resultPtr};
+    ++tlsNext;
+    return *resultPtr;
 }
 scalar dvmBoundaryCache::normalizedValue(label dv,const vector& U,scalar T,scalar R) const
 {

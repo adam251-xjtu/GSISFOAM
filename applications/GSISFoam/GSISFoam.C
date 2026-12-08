@@ -193,6 +193,8 @@ int main(int argc, char *argv[])
             label spentMacroCorrectors=0;
             scalar massBalanceValue=0,momentumBalanceValue=0,energyBalanceValue=0;
             scalar macroChangeResidualValue=0;
+            scalarField luRhoPrev, luTPrev;
+            vectorField luUPrev;
             // Only macro fields evolve here; the kinetic HoTs remain frozen.
             for
             (
@@ -203,50 +205,6 @@ int main(int argc, char *argv[])
             {
                 ++cumulativeMacroCorrectors;
                 ++spentMacroCorrectors;
-                volScalarField rhoMacroPrev
-                (
-                    IOobject
-                    (
-                        "rhoMacroPrev",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    rho
-                );
-
-                volVectorField UPrev
-                (
-                    IOobject
-                    (
-                        "UMacroPrev",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    U
-                );
-
-                volScalarField TMacroPrev
-                (
-                    IOobject
-                    (
-                        "TMacroPrev",
-                        runTime.timeName(),
-                        mesh,
-                        IOobject::NO_READ,
-                        IOobject::NO_WRITE
-                    ),
-                    T
-                );
-
-                bodyEnergySource=(bodyForce & U);
-                {
-                    gsisScopedTimer equationTimer(profileMacro,macroEquationSeconds);
-                    #include "macroEquations.H"
-                }
 
                 // An unchecked corrector cannot terminate or accept coupling.
                 const bool checkBalance=(macroIter+1)%macroBalanceCheckInterval==0
@@ -256,14 +214,35 @@ int main(int argc, char *argv[])
 
                 if (checkBalance || needMacroReport)
                 {
+                    luRhoPrev = rho.primitiveField();
+                    luUPrev = U.primitiveField();
+                    luTPrev = T.primitiveField();
+                }
+
+                {
+                    const vectorField& bfIn = bodyForce.primitiveField();
+                    const vectorField& uIn = U.primitiveField();
+                    scalarField& beIn = bodyEnergySource.primitiveFieldRef();
+                    forAll(beIn, c)
+                    {
+                        beIn[c] = bfIn[c] & uIn[c];
+                    }
+                }
+                {
+                    gsisScopedTimer equationTimer(profileMacro,macroEquationSeconds);
+                    #include "macroEquations.H"
+                }
+
+                if (checkBalance || needMacroReport)
+                {
                     FixedList<scalar, 7> macroRed(0.0);
                     {
                         const scalarField& rCur = rho.primitiveField();
-                        const scalarField& rPre = rhoMacroPrev.primitiveField();
+                        const scalarField& rPre = luRhoPrev;
                         const vectorField& uCur = U.primitiveField();
-                        const vectorField& uPre = UPrev.primitiveField();
+                        const vectorField& uPre = luUPrev;
                         const scalarField& tCur = T.primitiveField();
-                        const scalarField& tPre = TMacroPrev.primitiveField();
+                        const scalarField& tPre = luTPrev;
                         forAll(rCur, c)
                         {
                             macroRed[0] = max(macroRed[0], mag(rCur[c] - rPre[c]));
@@ -337,6 +316,7 @@ int main(int argc, char *argv[])
             }
             if (doMacroSolve && densityBasedMacro && luSgsMacro)
             {
+                gsisTransport.updateTransportFields(T, mu, kappa);
                 #include "macro/updateDensityMacroFlux.H"
             }
             if (doMacroSolve && luSgsMacroPtr.valid())

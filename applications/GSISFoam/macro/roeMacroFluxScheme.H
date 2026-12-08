@@ -2,6 +2,7 @@
 #define roeMacroFluxScheme_H
 
 #include "macroFluxScheme.H"
+#include "gsisThreadPool.H"
 
 namespace Foam
 {
@@ -16,6 +17,7 @@ class roeMacroFluxScheme
     scalar entropyFixCoefficient_;
     scalar minDensity_;
     scalar minTemperature_;
+    scalar aFloorSqr_;
 
     struct faceFlux
     {
@@ -24,7 +26,7 @@ class roeMacroFluxScheme
         scalar energy;
     };
 
-    scalar entropyFixedAbsEigenvalue(const scalar lambda, const scalar a) const
+    inline scalar entropyFixedAbsEigenvalue(const scalar lambda, const scalar a) const
     {
         const scalar absLambda = mag(lambda);
         const scalar delta = max(entropyFixCoefficient_*a, VSMALL);
@@ -37,9 +39,10 @@ class roeMacroFluxScheme
         return absLambda;
     }
 
-    faceFlux calcFaceFlux
+    inline faceFlux calcFaceFluxWithArea
     (
         const vector& Sf,
+        const scalar area,
         const scalar rhoLeft,
         const vector& ULeft,
         const scalar pLeft,
@@ -50,8 +53,6 @@ class roeMacroFluxScheme
         const scalar rhoERight
     ) const
     {
-        const scalar area = mag(Sf);
-
         if (area <= VSMALL)
         {
             return {0.0, vector::zero, 0.0};
@@ -88,24 +89,24 @@ class roeMacroFluxScheme
         const scalar energyFluxL = (rhoEL + pL)*unL;
         const scalar energyFluxR = (rhoER + pR)*unR;
 
-        const scalar sqrtRhoL = sqrt(rhoL);
-        const scalar sqrtRhoR = sqrt(rhoR);
-        const scalar denom = max(sqrtRhoL + sqrtRhoR, VSMALL);
+        const scalar sqrtRhoL = std::sqrt(rhoL);
+        const scalar sqrtRhoR = std::sqrt(rhoR);
+        const scalar invDenom = 1.0/max(sqrtRhoL + sqrtRhoR, VSMALL);
 
-        const vector UTilde = (sqrtRhoL*ULeft + sqrtRhoR*URight)/denom;
+        const vector UTilde = (sqrtRhoL*ULeft + sqrtRhoR*URight)*invDenom;
 
         const scalar HL = (rhoEL + pL)/rhoL;
         const scalar HR = (rhoER + pR)/rhoR;
-        const scalar HTilde = (sqrtRhoL*HL + sqrtRhoR*HR)/denom;
+        const scalar HTilde = (sqrtRhoL*HL + sqrtRhoR*HR)*invDenom;
 
         const scalar qTildeSqr = magSqr(UTilde);
-        const scalar aFloor = sqrt(max(gamma_*RValue_*minTemperature_, VSMALL));
         const scalar aTildeSqr = max
         (
             gammaMinusOne_*(HTilde - 0.5*qTildeSqr),
-            sqr(aFloor)
+            aFloorSqr_
         );
-        const scalar aTilde = sqrt(aTildeSqr);
+        const scalar aTilde = std::sqrt(aTildeSqr);
+        const scalar invATildeSqr = 1.0/aTildeSqr;
         const scalar unTilde = UTilde & n;
         const scalar rhoTilde = sqrtRhoL*sqrtRhoR;
 
@@ -116,10 +117,10 @@ class roeMacroFluxScheme
         const scalar deltaP = pR - pL;
 
         const scalar alphaMinus =
-            0.5*(deltaP - rhoTilde*aTilde*deltaUn)/aTildeSqr;
+            0.5*(deltaP - rhoTilde*aTilde*deltaUn)*invATildeSqr;
         const scalar alphaPlus =
-            0.5*(deltaP + rhoTilde*aTilde*deltaUn)/aTildeSqr;
-        const scalar alphaContact = deltaRho - deltaP/aTildeSqr;
+            0.5*(deltaP + rhoTilde*aTilde*deltaUn)*invATildeSqr;
+        const scalar alphaContact = deltaRho - deltaP*invATildeSqr;
 
         const scalar lambdaMinus =
             entropyFixedAbsEigenvalue(unTilde - aTilde, aTilde);
@@ -131,27 +132,29 @@ class roeMacroFluxScheme
         const scalar halfQTildeSqr = 0.5*qTildeSqr;
         const scalar UTildeDotDeltaUt = UTilde & deltaUt;
 
-        const scalar massDiss =
-            lambdaMinus*alphaMinus
-          + lambdaContact*alphaContact
-          + lambdaPlus*alphaPlus;
+        const scalar lAm = lambdaMinus*alphaMinus;
+        const scalar lAp = lambdaPlus*alphaPlus;
+        const scalar lAc = lambdaContact*alphaContact;
+
+        const scalar massDiss = lAm + lAc + lAp;
 
         const vector momentumDiss =
-            lambdaMinus*alphaMinus*(UTilde - aTilde*n)
+            lAm*(UTilde - aTilde*n)
           + lambdaContact*(alphaContact*UTilde + rhoTilde*deltaUt)
-          + lambdaPlus*alphaPlus*(UTilde + aTilde*n);
+          + lAp*(UTilde + aTilde*n);
 
         const scalar energyDiss =
-            lambdaMinus*alphaMinus*(HTilde - aTilde*unTilde)
+            lAm*(HTilde - aTilde*unTilde)
           + lambdaContact
             *(alphaContact*halfQTildeSqr + rhoTilde*UTildeDotDeltaUt)
-          + lambdaPlus*alphaPlus*(HTilde + aTilde*unTilde);
+          + lAp*(HTilde + aTilde*unTilde);
 
+        const scalar halfArea = 0.5*area;
         return
         {
-            area*(0.5*(massFluxL + massFluxR) - 0.5*massDiss),
-            area*(0.5*(momentumFluxL + momentumFluxR) - 0.5*momentumDiss),
-            area*(0.5*(energyFluxL + energyFluxR) - 0.5*energyDiss)
+            halfArea*((massFluxL + massFluxR) - massDiss),
+            halfArea*((momentumFluxL + momentumFluxR) - momentumDiss),
+            halfArea*((energyFluxL + energyFluxR) - energyDiss)
         };
     }
 
@@ -175,7 +178,8 @@ public:
         minTemperature_
         (
             dict.lookupOrDefault<scalar>("roeMinTemperature", VSMALL)
-        )
+        ),
+        aFloorSqr_(max(gamma_*RValue_*minTemperature_, VSMALL))
     {
         if (gammaMinusOne_ <= VSMALL)
         {
@@ -204,6 +208,7 @@ public:
         const labelUList& owner = mesh_.owner();
         const labelUList& neighbour = mesh_.neighbour();
         const vectorField& Sf = mesh_.Sf().primitiveField();
+        const scalarField& magSf = mesh_.magSf().primitiveField();
 
         scalarField& massFlux = massFlux_.primitiveFieldRef();
         vectorField& momentumFlux = momentumFlux_.primitiveFieldRef();
@@ -214,27 +219,49 @@ public:
         const scalarField& pCells = p.primitiveField();
         const scalarField& rhoECells = rhoE.primitiveField();
 
-        forAll(owner, facei)
+        const label nInt = owner.size();
+        const auto evalInternal = [&](const label f0, const label f1)
         {
-            const label own = owner[facei];
-            const label nei = neighbour[facei];
+            for (label facei = f0; facei < f1; ++facei)
+            {
+                const label own = owner[facei];
+                const label nei = neighbour[facei];
 
-            const faceFlux flux = calcFaceFlux
+                const faceFlux flux = calcFaceFluxWithArea
+                (
+                    Sf[facei],
+                    magSf[facei],
+                    rhoCells[own],
+                    UCells[own],
+                    pCells[own],
+                    rhoECells[own],
+                    rhoCells[nei],
+                    UCells[nei],
+                    pCells[nei],
+                    rhoECells[nei]
+                );
+
+                massFlux[facei] = flux.mass;
+                momentumFlux[facei] = flux.momentum;
+                energyFlux[facei] = flux.energy;
+            }
+        };
+
+        auto& pool = gsisThreadPool::instance();
+        if (pool.nThreads() > 1 && nInt >= 2048)
+        {
+            pool.parallelFor
             (
-                Sf[facei],
-                rhoCells[own],
-                UCells[own],
-                pCells[own],
-                rhoECells[own],
-                rhoCells[nei],
-                UCells[nei],
-                pCells[nei],
-                rhoECells[nei]
+                0, nInt, 2048,
+                [&](const label, const label f0, const label f1)
+                {
+                    evalInternal(f0, f1);
+                }
             );
-
-            massFlux[facei] = flux.mass;
-            momentumFlux[facei] = flux.momentum;
-            energyFlux[facei] = flux.energy;
+        }
+        else
+        {
+            evalInternal(0, nInt);
         }
 
         forAll(mesh_.boundary(), patchi)
@@ -258,21 +285,23 @@ public:
             }
 
             const vectorField& patchSf = mesh_.Sf().boundaryField()[patchi];
+            const scalarField& patchMagSf = mesh_.magSf().boundaryField()[patchi];
             const labelUList& faceCells = mesh_.boundary()[patchi].faceCells();
 
             const fvPatchScalarField& rhoPatch = rho.boundaryField()[patchi];
             const fvPatchVectorField& UPatch = U.boundaryField()[patchi];
             const fvPatchScalarField& pPatch = p.boundaryField()[patchi];
             const fvPatchScalarField& rhoEPatch = rhoE.boundaryField()[patchi];
+            const bool kineticBoundary = (UPatch.type() == "gsisKineticValue");
 
             forAll(massPatch, facei)
             {
                 const label own = faceCells[facei];
-                const bool kineticBoundary = UPatch.type() == "gsisKineticValue";
 
-                const faceFlux flux = calcFaceFlux
+                const faceFlux flux = calcFaceFluxWithArea
                 (
                     patchSf[facei],
+                    patchMagSf[facei],
                     kineticBoundary ? rhoPatch[facei] : rhoCells[own],
                     kineticBoundary ? UPatch[facei] : UCells[own],
                     kineticBoundary ? pPatch[facei] : pCells[own],

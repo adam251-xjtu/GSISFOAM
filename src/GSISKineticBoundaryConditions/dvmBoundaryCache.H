@@ -7,8 +7,11 @@
 #include "dvmBoundaryTools.H"
 #include "velocityReflection.H"
 #include "cllDiscreteOperator.H"
+#include "gsisThreadPool.H"
 #include <array>
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 
 namespace Foam
 {
@@ -27,6 +30,9 @@ class dvmBoundaryCache : public regIOobject
 public:
     struct Shape { scalarList values; scalar normalizer=0,incoming=0; };
 private:
+    mutable std::shared_mutex cacheMutex_;
+    bool wallStatesFrozen_=false;
+    uint64_t shapesVersion_=1;
     mutable std::map<std::array<scalar,8>,Shape> shapes_;
     bool periodicConfigured_=false,hasRotated_=false;
     List<List<labelList>> periodicMap_;
@@ -66,8 +72,32 @@ public:
     scalar wallDensity(scalar mass,const vector& n,const vector& U,scalar T,scalar R) const;
     void storeWall(label p,label f,const dvmDiffuseWallState& state,bool predicted=false);
     dvmDiffuseWallState wallState(label p,label f) const;
-    bool wallPrediction(label p,label f) const { return predictedWall_[p][f]; }
-    bool wallStateCached(label p,label f) const { return wallStateValid_[p][f]; }
+    void setWallStatesFrozen(bool frozen) { wallStatesFrozen_ = frozen; }
+    bool wallPrediction(label p,label f) const
+    {
+        if (wallStatesFrozen_) return predictedWall_[p][f];
+        std::shared_lock<std::shared_mutex> lock(cacheMutex_);
+        return predictedWall_[p][f];
+    }
+    bool wallStateCached(label p,label f) const
+    {
+        if (wallStatesFrozen_) return wallStateValid_[p][f];
+        std::shared_lock<std::shared_mutex> lock(cacheMutex_);
+        return wallStateValid_[p][f];
+    }
+    bool tryGetWallState(label p,label f,dvmDiffuseWallState& out) const
+    {
+        if (wallStatesFrozen_)
+        {
+            if (!predictedWall_[p][f] && !wallStateValid_[p][f]) return false;
+            out = {wallRho_.boundaryField()[p][f], wallT_.boundaryField()[p][f]};
+            return true;
+        }
+        std::shared_lock<std::shared_mutex> lock(cacheMutex_);
+        if (!predictedWall_[p][f] && !wallStateValid_[p][f]) return false;
+        out = {wallRho_.boundaryField()[p][f], wallT_.boundaryField()[p][f]};
+        return true;
+    }
     void clearWallPredictions();
     label reflectedVelocity(const vector& n,label dv) const
     { return reflection_->mapping(n)[dv]; }

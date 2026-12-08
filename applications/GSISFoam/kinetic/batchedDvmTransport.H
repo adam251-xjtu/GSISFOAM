@@ -9,6 +9,8 @@
 #include "mixedFvPatchFields.H"
 #include "UIPstream.H"
 #include "UOPstream.H"
+#include "gsisThreadPool.H"
+#include "dvmBoundaryCache.H"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -16,9 +18,11 @@
 namespace Foam
 {
 
-// Matrix-free batched parallel Euler/steadyState upwind DVM transport operator.
+// Matrix-free batched hybrid-parallel (physical-space MPI x velocity-space threads)
+// Euler/steadyState upwind DVM transport operator.
 // Coalesces MPI halo exchanges across discrete velocities per processor patch,
-// sends only outgoing velocities during sweeps, and prunes converged stencils.
+// sends only outgoing half-space velocities during sweeps, prunes converged stencils,
+// and parallelizes stencil sweeps and boundary evaluations dynamically across threads.
 class batchedDvmTransport
 {
     struct procIncomingEntry
@@ -44,7 +48,6 @@ class batchedDvmTransport
         labelList donor;
         scalarField coefficient;
         labelList order;
-        // Per-dv incoming entries indexed by dv-position in s.velocities
         List<List<procIncomingEntry>> procIncomingByDv;
         List<scalarField> nonCoupledFlux;
         bool acyclic = false;
@@ -65,11 +68,9 @@ class batchedDvmTransport
     bool hasCyclic_ = false;
     bool allAcyclic_ = true;
 
-    // Full-velocity buffers for boundary-field synchronization
     mutable List<scalarField> fullSendBufs_;
     mutable List<scalarField> fullRecvBufs_;
 
-    // Half-space (outgoing-only) buffers for sweep halo exchange
     List<List<procSendEntry>> sweepSendMap_;
     labelList sweepRecvCounts_;
     mutable List<scalarField> sweepSendBufs_;
@@ -126,10 +127,6 @@ public:
         sweepSendBufs_.setSize(nProc);
         sweepRecvBufs_.setSize(nProc);
 
-        // Precompute half-space outgoing/incoming slot maps per processor patch.
-        // Because Sf_A[pf] == -Sf_B[pf] for every paired processor face pf,
-        // iterating (dv = 0..nDV-1, pf = 0..nFaces-1) guarantees 1-to-1 ordering
-        // between sender's (v & Sf > 0) and receiver's (v & Sf < 0).
         List<List<label>> recvSlotOf(nProc);
         for (label pp = 0; pp < nProc; ++pp)
         {
@@ -174,7 +171,6 @@ public:
             sweepRecvBufs_[pp].setSize(rSlot, 0.0);
         }
 
-        // Group discrete velocities by active spatial projection
         DynamicList<vector> unique;
         List<DynamicList<label>> groupVelocities;
         forAll(velocities, dv)
@@ -261,7 +257,6 @@ public:
                 }
             }
 
-            // Processor & processorCyclic patches
             s.procIncomingByDv.setSize(s.velocities.size());
             List<DynamicList<procIncomingEntry>> pInByDv(s.velocities.size());
             for (label pp = 0; pp < nProc; ++pp)
@@ -391,14 +386,22 @@ public:
     {
         if (!Pstream::parRun() || procPatches_.empty()) return;
 
+        auto& pool = gsisThreadPool::instance();
         forAll(procPatches_, pp)
         {
             const List<procSendEntry>& sMap = sweepSendMap_[pp];
             scalar* dst = sweepSendBufs_[pp].data();
-            forAll(sMap, idx)
-            {
-                dst[idx] = f[sMap[idx].dv].primitiveField()[sMap[idx].cell];
-            }
+            pool.parallelFor
+            (
+                0, sMap.size(), 1024,
+                [&](const label, const label a, const label b)
+                {
+                    for (label idx = a; idx < b; ++idx)
+                    {
+                        dst[idx] = f[sMap[idx].dv].primitiveField()[sMap[idx].cell];
+                    }
+                }
+            );
         }
 
         const label startOfRequests = UPstream::nRequests();
@@ -439,6 +442,7 @@ public:
         const bool updateBoundaryFields
     ) const
     {
+        auto& pool = gsisThreadPool::instance();
         if (Pstream::parRun() && !procPatches_.empty())
         {
             forAll(procPatches_, pp)
@@ -447,15 +451,22 @@ public:
                 if (!nFaces) continue;
                 const labelUList& fc = mesh_.boundary()[procPatches_[pp]].faceCells();
                 scalar* dst = fullSendBufs_[pp].data();
-                for (label dv = 0; dv < nDV_; ++dv)
-                {
-                    const scalarField& fCells = f[dv].primitiveField();
-                    scalar* row = dst + dv*nFaces;
-                    for (label pf = 0; pf < nFaces; ++pf)
+                pool.parallelFor
+                (
+                    0, nDV_, 32,
+                    [&](const label, const label dv0, const label dv1)
                     {
-                        row[pf] = fCells[fc[pf]];
+                        for (label dv = dv0; dv < dv1; ++dv)
+                        {
+                            const scalarField& fCells = f[dv].primitiveField();
+                            scalar* row = dst + dv*nFaces;
+                            for (label pf = 0; pf < nFaces; ++pf)
+                            {
+                                row[pf] = fCells[fc[pf]];
+                            }
+                        }
                     }
-                }
+                );
             }
 
             const label startOfRequests = UPstream::nRequests();
@@ -493,15 +504,22 @@ public:
                     const label nFaces = procPatchSizes_[pp];
                     if (!nFaces) continue;
                     const scalar* src = fullRecvBufs_[pp].cdata();
-                    for (label dv = 0; dv < nDV_; ++dv)
-                    {
-                        fvPatchScalarField& pfld = f[dv].boundaryFieldRef()[p];
-                        const scalar* row = src + dv*nFaces;
-                        for (label pf = 0; pf < nFaces; ++pf)
+                    pool.parallelFor
+                    (
+                        0, nDV_, 32,
+                        [&](const label, const label dv0, const label dv1)
                         {
-                            pfld[pf] = row[pf];
+                            for (label dv = dv0; dv < dv1; ++dv)
+                            {
+                                fvPatchScalarField& pfld = f[dv].boundaryFieldRef()[p];
+                                const scalar* row = src + dv*nFaces;
+                                for (label pf = 0; pf < nFaces; ++pf)
+                                {
+                                    pfld[pf] = row[pf];
+                                }
+                            }
                         }
-                    }
+                    );
                 }
             }
         }
@@ -515,22 +533,33 @@ public:
                 const cyclicFvPatch& cyclic = refCast<const cyclicFvPatch>(patch);
                 const labelUList& remote = cyclic.neighbFvPatch().faceCells();
                 const label nFaces = patch.size();
-                for (label dv = 0; dv < nDV_; ++dv)
-                {
-                    const scalarField& fCells = f[dv].primitiveField();
-                    fvPatchScalarField& pfld = f[dv].boundaryFieldRef()[p];
-                    for (label pf = 0; pf < nFaces; ++pf)
+                pool.parallelFor
+                (
+                    0, nDV_, 32,
+                    [&](const label, const label dv0, const label dv1)
                     {
-                        pfld[pf] = fCells[remote[pf]];
+                        for (label dv = dv0; dv < dv1; ++dv)
+                        {
+                            const scalarField& fCells = f[dv].primitiveField();
+                            fvPatchScalarField& pfld = f[dv].boundaryFieldRef()[p];
+                            for (label pf = 0; pf < nFaces; ++pf)
+                            {
+                                pfld[pf] = fCells[remote[pf]];
+                            }
+                        }
                     }
-                }
+                );
             }
         }
     }
 
-    void correctBoundariesCoalesced(PtrList<volScalarField>& f) const
+    void correctBoundariesCoalesced
+    (
+        PtrList<volScalarField>& f,
+        dvmBoundaryCache* cache = nullptr
+    ) const
     {
-        for (label dv = 0; dv < nDV_; ++dv)
+        auto evalDv = [&](const label dv)
         {
             auto& bf = f[dv].boundaryFieldRef();
             forAll(nonCoupledPatches_, k)
@@ -538,13 +567,43 @@ public:
                 const label p = nonCoupledPatches_[k];
                 bf[p].evaluate();
             }
+        };
+
+        auto& pool = gsisThreadPool::instance();
+        if (pool.nThreads() <= 1 || nDV_ < 64)
+        {
+            for (label dv = 0; dv < nDV_; ++dv) evalDv(dv);
+        }
+        else
+        {
+            // Warm up diffuse-wall and Maxwellian shape cache on main thread first
+            evalDv(0);
+            if (nDV_ > 1) evalDv(nDV_ - 1);
+            if (nDV_ > 2)
+            {
+                if (cache) cache->setWallStatesFrozen(true);
+                try
+                {
+                    pool.parallelFor
+                    (
+                        1, nDV_ - 1, 32,
+                        [&](const label, const label dv0, const label dv1)
+                        {
+                            for (label dv = dv0; dv < dv1; ++dv) evalDv(dv);
+                        }
+                    );
+                }
+                catch (...)
+                {
+                    if (cache) cache->setWallStatesFrozen(false);
+                    throw;
+                }
+                if (cache) cache->setWallStatesFrozen(false);
+            }
         }
         exchangeProcessorHalos(f, true);
     }
 
-    // Solve all Nv transport equations in a batched matrix-free parallel sweep.
-    // Uses outgoing-only halo exchanges and per-stencil convergence pruning.
-    // Returns local (maxChangeFromStart, maxValue) relative to `iterationStart`.
     FixedList<scalar, 2> solveAll
     (
         PtrList<volScalarField>& f,
@@ -559,6 +618,9 @@ public:
             timeScheme == "steadyState" ? scalar(0) : 1.0/mesh_.time().deltaTValue();
 
         const label nCells = mesh_.nCells();
+        const label nStencils = stencils_.size();
+        auto& pool = gsisThreadPool::instance();
+        const label nThreads = pool.nThreads();
 
         struct bcEntry
         {
@@ -576,74 +638,81 @@ public:
 
         if (totalNcFaces > 0)
         {
-            forAll(stencils_, g)
-            {
-                const velocityStencil& s = stencils_[g];
-                forAll(s.velocities, idx)
+            pool.parallelFor
+            (
+                0, nStencils, 2,
+                [&](const label, const label g0, const label g1)
                 {
-                    const label dv = s.velocities[idx];
-                    DynamicList<bcEntry> entries(totalNcFaces);
-                    forAll(nonCoupledPatches_, k)
+                    for (label g = g0; g < g1; ++g)
                     {
-                        const label p = nonCoupledPatches_[k];
-                        const fvPatchScalarField& pfld = f[dv].boundaryField()[p];
-                        const scalarField& bFlux = s.nonCoupledFlux[k];
-                        const label nFaces = pfld.size();
-                        const labelUList& fc = pfld.patch().faceCells();
-                        if (isA<mixedFvPatchScalarField>(pfld))
+                        const velocityStencil& s = stencils_[g];
+                        forAll(s.velocities, idx)
                         {
-                            const mixedFvPatchScalarField& mf =
-                                refCast<const mixedFvPatchScalarField>(pfld);
-                            const scalarField& vf = mf.valueFraction();
-                            const scalarField& rv = mf.refValue();
-                            const scalarField& rg = mf.refGrad();
-                            const scalarField& dc = pfld.patch().deltaCoeffs();
-                            for (label pf = 0; pf < nFaces; ++pf)
+                            const label dv = s.velocities[idx];
+                            DynamicList<bcEntry> entries(totalNcFaces);
+                            forAll(nonCoupledPatches_, k)
                             {
-                                const scalar oneMinusVf = 1.0 - vf[pf];
-                                const scalar dAdd = bFlux[pf]*oneMinusVf;
-                                const scalar rAdd =
-                                    -bFlux[pf]*(vf[pf]*rv[pf] + oneMinusVf*rg[pf]/dc[pf]);
-                                if (dAdd != 0 || rAdd != 0)
+                                const label p = nonCoupledPatches_[k];
+                                const fvPatchScalarField& pfld = f[dv].boundaryField()[p];
+                                const scalarField& bFlux = s.nonCoupledFlux[k];
+                                const label nFaces = pfld.size();
+                                const labelUList& fc = pfld.patch().faceCells();
+                                if (isA<mixedFvPatchScalarField>(pfld))
                                 {
-                                    entries.append(bcEntry{fc[pf], dAdd, rAdd});
+                                    const mixedFvPatchScalarField& mf =
+                                        refCast<const mixedFvPatchScalarField>(pfld);
+                                    const scalarField& vf = mf.valueFraction();
+                                    const scalarField& rv = mf.refValue();
+                                    const scalarField& rg = mf.refGrad();
+                                    const scalarField& dc = pfld.patch().deltaCoeffs();
+                                    for (label pf = 0; pf < nFaces; ++pf)
+                                    {
+                                        const scalar oneMinusVf = 1.0 - vf[pf];
+                                        const scalar dAdd = bFlux[pf]*oneMinusVf;
+                                        const scalar rAdd =
+                                            -bFlux[pf]*(vf[pf]*rv[pf] + oneMinusVf*rg[pf]/dc[pf]);
+                                        if (dAdd != 0 || rAdd != 0)
+                                        {
+                                            entries.append(bcEntry{fc[pf], dAdd, rAdd});
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    tmp<scalarField> weights(new scalarField(nFaces));
+                                    scalarField& wRef = weights.ref();
+                                    for (label pf = 0; pf < nFaces; ++pf)
+                                    {
+                                        wRef[pf] = bFlux[pf] >= 0 ? scalar(1) : scalar(0);
+                                    }
+                                    const scalarField internal(pfld.valueInternalCoeffs(weights));
+                                    const scalarField boundary(pfld.valueBoundaryCoeffs(weights));
+                                    for (label pf = 0; pf < nFaces; ++pf)
+                                    {
+                                        const scalar dAdd = bFlux[pf]*internal[pf];
+                                        const scalar rAdd = -bFlux[pf]*boundary[pf];
+                                        if (dAdd != 0 || rAdd != 0)
+                                        {
+                                            entries.append(bcEntry{fc[pf], dAdd, rAdd});
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        else
-                        {
-                            tmp<scalarField> weights(new scalarField(nFaces));
-                            scalarField& wRef = weights.ref();
-                            for (label pf = 0; pf < nFaces; ++pf)
-                            {
-                                wRef[pf] = bFlux[pf] >= 0 ? scalar(1) : scalar(0);
-                            }
-                            const scalarField internal(pfld.valueInternalCoeffs(weights));
-                            const scalarField boundary(pfld.valueBoundaryCoeffs(weights));
-                            for (label pf = 0; pf < nFaces; ++pf)
-                            {
-                                const scalar dAdd = bFlux[pf]*internal[pf];
-                                const scalar rAdd = -bFlux[pf]*boundary[pf];
-                                if (dAdd != 0 || rAdd != 0)
-                                {
-                                    entries.append(bcEntry{fc[pf], dAdd, rAdd});
-                                }
-                            }
+                            bcTerms[dv].transfer(entries);
                         }
                     }
-                    bcTerms[dv].transfer(entries);
                 }
-            }
+            );
         }
 
         const bool singlePassExact =
             !Pstream::parRun() && !hasCyclic_ && allAcyclic_;
 
-        scalarField stencilDiag(nCells);
-        scalarField diag(nCells);
-        scalarField rhs(nCells);
+        List<scalarField> tStencilDiag(nThreads, scalarField(nCells));
+        List<scalarField> tDiag(nThreads, scalarField(nCells));
+        List<scalarField> tRhs(nThreads, scalarField(nCells));
+        scalarList tMaxVal(nThreads, VSMALL);
 
-        const label nStencils = stencils_.size();
         boolList stencilActive(nStencils, true);
         scalarField stencilDiff(nStencils + 1, 0.0);
 
@@ -657,94 +726,112 @@ public:
             }
 
             stencilDiff = 0.0;
-            scalar localMaxVal = VSMALL;
+            tMaxVal = VSMALL;
 
-            for (label g = 0; g < nStencils; ++g)
-            {
-                if (!stencilActive[g]) continue;
-
-                const velocityStencil& s = stencils_[g];
-                const scalarField& outflow = s.outflow;
-                const labelList& order = s.order;
-                const labelList& start = s.start;
-                const labelList& donor = s.donor;
-                const scalarField& coeff = s.coefficient;
-
-                if (invTau)
+            pool.parallelFor
+            (
+                0, nStencils, 2,
+                [&](const label tid, const label g0, const label g1)
                 {
-                    const scalarField& itau = *invTau;
-                    for (label c = 0; c < nCells; ++c)
+                    scalarField& stencilDiag = tStencilDiag[tid];
+                    scalarField& diag = tDiag[tid];
+                    scalarField& rhs = tRhs[tid];
+                    scalar locMax = tMaxVal[tid];
+
+                    for (label g = g0; g < g1; ++g)
                     {
-                        stencilDiag[c] = inverseDt + itau[c] + outflow[c];
-                    }
-                }
-                else
-                {
-                    for (label c = 0; c < nCells; ++c)
-                    {
-                        stencilDiag[c] = inverseDt + outflow[c];
-                    }
-                }
+                        if (!stencilActive[g]) continue;
 
-                scalar sDiff = 0.0;
+                        const velocityStencil& s = stencils_[g];
+                        const scalarField& outflow = s.outflow;
+                        const labelList& order = s.order;
+                        const labelList& start = s.start;
+                        const labelList& donor = s.donor;
+                        const scalarField& coeff = s.coefficient;
 
-                forAll(s.velocities, idx)
-                {
-                    const label dv = s.velocities[idx];
-                    const scalarField& src = rhsSources[dv];
-                    scalarField& fVals = f[dv].primitiveFieldRef();
-
-                    diag = stencilDiag;
-
-                    if (inverseDt > 0)
-                    {
-                        const scalarField& old = f[dv].oldTime().primitiveField();
-                        for (label c = 0; c < nCells; ++c)
+                        if (invTau)
                         {
-                            rhs[c] = inverseDt*old[c] + src[c];
+                            const scalarField& itau = *invTau;
+                            for (label c = 0; c < nCells; ++c)
+                            {
+                                stencilDiag[c] = inverseDt + itau[c] + outflow[c];
+                            }
                         }
-                    }
-                    else
-                    {
-                        rhs = src;
-                    }
-
-                    const List<bcEntry>& bce = bcTerms[dv];
-                    forAll(bce, b)
-                    {
-                        diag[bce[b].cell] += bce[b].diagAdd;
-                        rhs[bce[b].cell] += bce[b].rhsAdd;
-                    }
-
-                    const List<procIncomingEntry>& pIn = s.procIncomingByDv[idx];
-                    forAll(pIn, e)
-                    {
-                        const procIncomingEntry& pe = pIn[e];
-                        rhs[pe.cell] += pe.coeff*sweepRecvBufs_[pe.pp][pe.slot];
-                    }
-
-                    for (label i = 0; i < nCells; ++i)
-                    {
-                        const label c = order[i];
-                        scalar val = rhs[c];
-                        const label kEnd = start[c + 1];
-                        for (label k = start[c]; k < kEnd; ++k)
+                        else
                         {
-                            val += coeff[k]*fVals[donor[k]];
+                            for (label c = 0; c < nCells; ++c)
+                            {
+                                stencilDiag[c] = inverseDt + outflow[c];
+                            }
                         }
-                        const scalar updated = val/diag[c];
-                        const scalar diff = mag(updated - fVals[c]);
-                        if (diff > sDiff) sDiff = diff;
-                        const scalar absU = mag(updated);
-                        if (absU > localMaxVal) localMaxVal = absU;
-                        fVals[c] = updated;
+
+                        scalar sDiff = 0.0;
+
+                        forAll(s.velocities, idx)
+                        {
+                            const label dv = s.velocities[idx];
+                            const scalarField& src = rhsSources[dv];
+                            scalarField& fVals = f[dv].primitiveFieldRef();
+
+                            diag = stencilDiag;
+
+                            if (inverseDt > 0)
+                            {
+                                const scalarField& old = f[dv].oldTime().primitiveField();
+                                for (label c = 0; c < nCells; ++c)
+                                {
+                                    rhs[c] = inverseDt*old[c] + src[c];
+                                }
+                            }
+                            else
+                            {
+                                rhs = src;
+                            }
+
+                            const List<bcEntry>& bce = bcTerms[dv];
+                            forAll(bce, b)
+                            {
+                                diag[bce[b].cell] += bce[b].diagAdd;
+                                rhs[bce[b].cell] += bce[b].rhsAdd;
+                            }
+
+                            const List<procIncomingEntry>& pIn = s.procIncomingByDv[idx];
+                            forAll(pIn, e)
+                            {
+                                const procIncomingEntry& pe = pIn[e];
+                                rhs[pe.cell] += pe.coeff*sweepRecvBufs_[pe.pp][pe.slot];
+                            }
+
+                            for (label i = 0; i < nCells; ++i)
+                            {
+                                const label c = order[i];
+                                scalar val = rhs[c];
+                                const label kEnd = start[c + 1];
+                                for (label k = start[c]; k < kEnd; ++k)
+                                {
+                                    val += coeff[k]*fVals[donor[k]];
+                                }
+                                const scalar updated = val/diag[c];
+                                const scalar diff = mag(updated - fVals[c]);
+                                if (diff > sDiff) sDiff = diff;
+                                const scalar absU = mag(updated);
+                                if (absU > locMax) locMax = absU;
+                                fVals[c] = updated;
+                            }
+                        }
+                        stencilDiff[g] = sDiff;
                     }
+                    tMaxVal[tid] = locMax;
                 }
-                stencilDiff[g] = sDiff;
-            }
+            );
 
             if (singlePassExact) break;
 
+            scalar localMaxVal = VSMALL;
+            for (label tid = 0; tid < nThreads; ++tid)
+            {
+                if (tMaxVal[tid] > localMaxVal) localMaxVal = tMaxVal[tid];
+            }
             stencilDiff[nStencils] = localMaxVal;
             Pstream::listCombineGather(stencilDiff, maxEqOp<scalar>());
             Pstream::broadcast(stencilDiff);
@@ -768,19 +855,38 @@ public:
             if (!anyActive) break;
         }
 
+        scalarList tChange(nThreads, 0.0);
+        tMaxVal = VSMALL;
+        pool.parallelFor
+        (
+            0, nDV_, 32,
+            [&](const label tid, const label dv0, const label dv1)
+            {
+                scalar lc = tChange[tid];
+                scalar lv = tMaxVal[tid];
+                for (label dv = dv0; dv < dv1; ++dv)
+                {
+                    const scalarField& fNow = f[dv].primitiveField();
+                    const scalarField& fStart = iterationStart[dv];
+                    for (label c = 0; c < nCells; ++c)
+                    {
+                        const scalar ch = mag(fNow[c] - fStart[c]);
+                        if (ch > lc) lc = ch;
+                        const scalar av = mag(fNow[c]);
+                        if (av > lv) lv = av;
+                    }
+                }
+                tChange[tid] = lc;
+                tMaxVal[tid] = lv;
+            }
+        );
+
         scalar maxChange = 0.0;
         scalar maxValue = VSMALL;
-        for (label dv = 0; dv < nDV_; ++dv)
+        for (label tid = 0; tid < nThreads; ++tid)
         {
-            const scalarField& fNow = f[dv].primitiveField();
-            const scalarField& fStart = iterationStart[dv];
-            for (label c = 0; c < nCells; ++c)
-            {
-                const scalar ch = mag(fNow[c] - fStart[c]);
-                if (ch > maxChange) maxChange = ch;
-                const scalar av = mag(fNow[c]);
-                if (av > maxValue) maxValue = av;
-            }
+            if (tChange[tid] > maxChange) maxChange = tChange[tid];
+            if (tMaxVal[tid] > maxValue) maxValue = tMaxVal[tid];
         }
 
         return FixedList<scalar, 2>{maxChange, maxValue};

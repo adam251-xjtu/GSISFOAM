@@ -4,9 +4,18 @@
 #include "IOdictionary.H"
 #include "surfaceFields.H"
 #include <cmath>
+#include <mutex>
 
 namespace Foam
 {
+namespace
+{
+    std::mutex& dvmPatchPropertiesMutex()
+    {
+        static std::mutex mtx;
+        return mtx;
+    }
+}
 
 defineTypeNameAndDebug(gsisDVMDistributionFvPatchScalarField, 0);
 
@@ -51,6 +60,13 @@ bool gsisDVMDistributionFvPatchScalarField::patchListed
 
 void gsisDVMDistributionFvPatchScalarField::readProperties() const
 {
+    if (propertiesRead_)
+    {
+        return;
+    }
+
+    // Serialize dictionary/ITstream reads across velocity threads (runs once per patch field).
+    std::lock_guard<std::mutex> propsLock(dvmPatchPropertiesMutex());
     if (propertiesRead_)
     {
         return;
@@ -204,8 +220,11 @@ dvmDiffuseWallState gsisDVMDistributionFvPatchScalarField::wallStateFromOutgoing
     const scalar heatIntoGas
 ) const
 {
-    if (cache_->wallPrediction(patch().index(),facei) || cache_->wallStateCached(patch().index(),facei))
-        return cache_->wallState(patch().index(),facei);
+    dvmDiffuseWallState cachedState{0, 0};
+    if (cache_->tryGetWallState(patch().index(), facei, cachedState))
+    {
+        return cachedState;
+    }
     const objectRegistry& obr = db();
 
     scalar outgoingFlux = 0.0;

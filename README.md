@@ -362,6 +362,7 @@ For a kinetic-only baseline, use transient time discretization with `macroSolve 
 | --- | --- |
 | `luSgs` | 可从第 3 节配置开始。`luSgs` 子字典有 `CFL`、`sweeps`、`relaxation`、`minDensity`、`minTemperature`，先用默认值 / Start from Section 3. Use defaults for these controls initially |
 | `legacy`, `implicitDefectCorrection` | 可作原始宏观迭代与隐式缺陷校正对照；保留 `rho/U/rhoE` 的线性求解器配置 / Reference macro iterations, with or without implicit defect correction; retain linear solver settings for `rho/U/rhoE` |
+
 `solveMass`、`solveMomentum`、`solveEnergy` 通常都保留 `true`。`alphaHoT` 控制高阶项松弛，`omegaProjection` 控制反馈幅度，均为 `[0,1]`；`omegaProjection 0` 会跳过宏观求解。`macroWallLayers > 0` 只与 `luSgs` 组合且必须保留内部单元。其他高级项见 [接口参考 / Interface reference](docs/INTERFACES.md)。
 
 Normally keep `solveMass`, `solveMomentum` and `solveEnergy` all `true`. `alphaHoT` relaxes the higher-order terms and `omegaProjection` weights feedback, both in `[0,1]`; `omegaProjection 0` bypasses the macro solve. `macroWallLayers > 0` requires `luSgs` and must leave interior cells. The interface reference gives other advanced controls.
@@ -386,11 +387,23 @@ In ParaView, use `paraFoam -case "$CASE"` if your installation provides it, or c
 <a id="parallel-restart"></a>
 ## 6. 并行与续算 / Parallel runs and restarts
 
-### 6.1 物理空间并行 / Physical-space MPI
+### 6.1 物理空间 MPI 与速度空间多线程混合并行 / Hybrid physical-space MPI & velocity-space threading
 
-以下是对第 3 节新算例的并行启动方法。先生成网格，使用没有旧 `processor*` 的目录。`numberOfSubdomains`、`coeffs.n` 的乘积及 `mpirun -np` 必须一致；`empty` 方向不拆分。每个进程仍保存相应碰撞表和完整速度网格。
+GSISOpenFOAM 支持二维混合并行：物理空间通过 OpenFOAM 原生 MPI 区域分解（ $`P_x`$ 进程），进程内通过持久 C++17 动态工作窃取线程池对离散速度空间、上风输运模板、矩规约、宏观 LU-SGS 残差/通量与全 Boltzmann 碰撞（线程安全 FFTW3）并行（ $`N_t`$ 线程，总核数 $`N_c = P_x \times N_t`$ ）。可通过环境变量 `GSIS_THREADS`（正整数或 `auto`/`0`）或在 `constant/DVMProperties` 中设置 `velocityThreads` 控制线程数（默认 `1`，环境变量优先）。所有 MPI 通信均严格在主线程完成（`MPI_THREAD_FUNNELED` 安全）。
 
-The following runs a fresh case from Section 3 in parallel. Generate the mesh first and use a directory without old `processor*` data. Match `numberOfSubdomains`, the product of `coeffs.n` and `mpirun -np`. Do not partition the `empty` direction. Each rank still holds its collision tables and the full velocity grid.
+GSISOpenFOAM supports hybrid 2D parallelism: physical-space MPI domain decomposition across $`P_x`$ ranks combined with an intra-rank persistent C++17 dynamic work-stealing thread pool ($`N_t`$ threads; total cores $`N_c = P_x \times N_t`$) over discrete velocities, upwind stencils, moment reductions, macroscopic LU-SGS fluxes/residuals, and full-Boltzmann collisions (thread-safe FFTW3). Set the thread count via `GSIS_THREADS` (positive integer or `auto`/`0`) or `velocityThreads` in `constant/DVMProperties` (default `1`; `GSIS_THREADS` takes precedence). All MPI calls remain strictly on the main thread (`MPI_THREAD_FUNNELED`-safe).
+
+```bash
+# Pure velocity-space dynamic threading (1 MPI rank x 4 threads, zero domain decomposition needed)
+GSIS_THREADS=4 GSISFoam -case "$CASE" > "$CASE/log.threads" 2>&1
+
+# Hybrid 2D parallelism (e.g. 2 physical-space MPI ranks x 4 velocity threads = 8 cores)
+GSIS_THREADS=4 mpirun -np 2 GSISFoam -case "$CASE" -parallel > "$CASE/log.hybrid" 2>&1
+```
+
+以下是对第 3 节新算例的物理空间 MPI 启动方法。先生成网格，使用没有旧 `processor*` 的目录。`numberOfSubdomains`、`coeffs.n` 的乘积及 `mpirun -np` 必须一致；`empty` 方向不拆分。每个进程仍保存相应碰撞表和完整速度网格。
+
+The following runs a fresh case from Section 3 with physical-space MPI. Generate the mesh first and use a directory without old `processor*` data. Match `numberOfSubdomains`, the product of `coeffs.n` and `mpirun -np`. Do not partition the `empty` direction. Each rank still holds its collision tables and the full velocity grid.
 
 ```bash
 (

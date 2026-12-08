@@ -4,13 +4,14 @@
 #include "dvmBoundaryTools.H"
 #include <array>
 #include <map>
+#include <mutex>
 
 namespace Foam
 {
 
 inline bool kineticSymmetry(const word& type)
 {
-    return type=="symmetry" || type=="symmetryPlane";
+    return type=="symmetry" || type=="symmetryPlane" || type=="wedge";
 }
 
 inline dvmBoundaryFlux reflectedHalfFlux(const dvmBoundaryFlux& out,const vector& n)
@@ -26,6 +27,7 @@ class velocityReflection
     scalar tolerance_;
     using Key=std::array<long long,3>;
     std::map<Key,label> nodes_;
+    mutable std::mutex mapsMutex_;
     mutable std::map<std::array<scalar,3>,labelList> maps_;
     Key key(const vector& v) const
     {
@@ -41,8 +43,11 @@ public:
     const labelList& mapping(const vector& n) const
     {
         const std::array<scalar,3> normal{n.x(),n.y(),n.z()};
-        const auto found=maps_.find(normal);
-        if (found!=maps_.end()) return found->second;
+        {
+            std::lock_guard<std::mutex> lock(mapsMutex_);
+            const auto found=maps_.find(normal);
+            if (found!=maps_.end()) return found->second;
+        }
         labelList map(xi_.size(),-1);
         boolList used(xi_.size(),false);
         forAll(xi_,i)
@@ -63,6 +68,7 @@ public:
                     << "specular reflection about normal " << n << exit(FatalError);
             used[map[i]]=true;
         }
+        std::lock_guard<std::mutex> lock(mapsMutex_);
         return maps_.emplace(normal,std::move(map)).first->second;
     }
 };

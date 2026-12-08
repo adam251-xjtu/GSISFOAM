@@ -28,7 +28,7 @@ GSISOpenFOAM factors case configuration into five focused dictionaries so modify
 | --- | --- | --- |
 | `constant/GSISProperties` | 动理学分支选择、外层 GSIS 耦合控制、气体物性、宏观求解器选择 | 必需 / Required |
 | `constant/DVMProperties` | 非线性 `DVM` 分布函数、速度网格、松弛/全碰撞算子、投影与输出控制 | `DVM` 分支必需 / Required for `DVM` |
-| `constant/LBEProperties` | 线性化 `LBE` 扰动分布、参考态 $M_0$、线性化碰撞算子与缓存控制 | `LBE` 分支必需 / Required for `LBE` |
+| `constant/LBEProperties` | 线性化 `LBE` 扰动分布、参考态 $`M_0`$ 、线性化碰撞算子与缓存控制 | `LBE` 分支必需 / Required for `LBE` |
 | `constant/DensityProperties` | 守恒密度基宏观求解器（Roe 通量与迭代方法选择） | 启用 `densityBased` 时必需 / Required |
 | `constant/boundaryProperty` | 共享动理学壁面、远场、出口状态与宏观边界更新策略 | 必需 / Required |
 
@@ -112,13 +112,13 @@ collisionScale      0.01;               // fastSpectral / tcheremissine 的碰�
 | 速度对法 `tcheremissine` | `angularSamples`, `pairStride`, `maxPairCount`, `minimumProduct` | 离散速度对动量/能量精确守恒；在 `LBE` 中支持预计算 CSR 雅可比缓存 |
 | `LBE` 线性化缓存 | `cacheLinearizedCollision` | 为 `true` 时，启动阶段缓存 `fastSpectral` 参考谱/卷积或 `tcheremissine` 精确 CSR 雅可比矩阵 |
 
-> **物理标定提示 / Calibration Note**：使用 `fastSpectral` 或 `tcheremissine` 全碰撞核时，需显式标定 `collisionScale`（及 `fastSpectral.KnPrime`），使均匀应力松弛时间与宏观黏性 $\tau_\sigma = \mu_{\mathrm{ref}}/p_0$ 保持一致。
+> **物理标定提示 / Calibration Note**：使用 `fastSpectral` 或 `tcheremissine` 全碰撞核时，需显式标定 `collisionScale`（及 `fastSpectral.KnPrime`），使均匀应力松弛时间与宏观黏性 $`\tau_\sigma = \mu_{\mathrm{ref}}/p_0`$ 保持一致。
 
 ### 2.3 分支专属控制项 / Branch-Specific Controls
 
 - **`DVMProperties`**：
   - 投影与正性：`conservativeProjectionCorrection`、`projectionSafetyFactor`、`projectionMomentTolerance`（默认 `1e-10`）、`collisionPositivityCorrection`、`minDistribution`、`minTemperature`。
-  - 性能与输出：`batchEquilibrium`、`fusedMoments`、`writeDistributions`（设为 `true` 写出全部 `f_0..f_{N_v-1}` 用于完整续算）、`profileTimings`。
+  - 性能、并行与输出：`batchEquilibrium`（默认 `true`）、`fusedMoments`（默认 `true`）、`batchedTransport`（默认 `true`）、`batchedTransportTolerance`（默认 `1e-10`）、`batchedTransportMaxSweeps`（默认 `64`）、`velocityThreads`（进程内速度空间/单元块动态线程数，默认 `1`，`0` 表示自动检测；环境变量 `GSIS_THREADS` 优先）、`writeDistributions`（设为 `true` 写出全部 `f_0..f_{N_v-1}` 用于完整续算）、`profileTimings`。
 - **`LBEProperties`**：
   - 参考态 `referenceState`：`useInitialAverages`、`p0`、`U0`、`T0`（续算时写入 `uniform/LBEReferenceState`）。
   - 扰动控制与输出：`writePerturbations`、`profileTimings`、`minTemperature`、`maxRecommendedCourant`、`limitPerturbations`（保持 `false` 以确保严格线性演化）、`minDistributionFraction`、`perturbationLimiter`。
@@ -132,9 +132,9 @@ collisionScale      0.01;               // fastSpectral / tcheremissine 的碰�
 
 - `GSIS.type`：固定为 `GSISII`。
 - `GSIS.mode`：`steady`（需配合 `system/fvSchemes` 中 `ddtSchemes { default steadyState; }`）或 `transient`。稳态模式下 `controlDict` 中的非零 `deltaT` 仍作为迭代响应时间尺度。
-- 收敛判定：`maxOuterIter`、`tolerance`、`outerRequireConvergence`、`convergenceCheckSteps`、`macroMaxIter`、`macroTolerance`、`macroRequireConvergence`、`macroReportSteps`。
+- 收敛判定：`maxOuterIter`、`tolerance`、`outerRequireConvergence`、`convergenceCheckSteps`、`macroMaxIter`、`macroTolerance`、`macroRequireConvergence`、`macroReportSteps`、`macroBalanceCheckInterval`、`macroWarmStart`。
 - **HoT 与反馈开关**：
-  - `alphaHoT`：高阶本构项 $(\mathbf{H}_\sigma, \mathbf{H}_q)$ 的松弛权重（标准值为 `1`）。
+  - `alphaHoT`：高阶本构项 $`(\mathbf{H}_\sigma, \mathbf{H}_q)`$ 的松弛权重（标准值为 `1`）。
   - `omegaProjection`：宏观状态向微观分布反馈的权重（标准值为 `1`）。
   - 设 `macroSolve false` 且 `omegaProjection 0` 即无缝切换为配对的纯动理学常规迭代（CIS）基准。
 
@@ -192,7 +192,7 @@ wallStates
 ```
 
 - **宏观壁面更新模式（`macroUpdate`）**：`DVM` 与 `LBE` 均支持 `frozen` 与 `maxwellianIncrement`；`DVM` 额外支持 Grad-13 半空间增量 `grad13Increment`。
-- **CLL 散射参数**：当 `reflection CLL` 时，在对应壁面状态中设置 `normalEnergyAccommodation`（$\alpha_n$）与 `tangentialMomentumAccommodation`（$\sigma_t$），全局离散核控制项为 `maxKernelEntries`、`cachedKernels`、`balanceTolerance`、`balanceIterations`。
+- **CLL 散射参数**：当 `reflection CLL` 时，在对应壁面状态中设置 `normalEnergyAccommodation`（ $`\alpha_n`$ ）与 `tangentialMomentumAccommodation`（ $`\sigma_t`$ ），全局离散核控制项为 `maxKernelEntries`、`cachedKernels`、`balanceTolerance`、`balanceIterations`。
 - **外流远场状态（`farFieldStates`）**：为每个 `farFieldPatches` 条目指定独立的 `rho`、`U`、`T`（须满足 `rho > 0`、`T > 0`）。
 
 ---
@@ -220,7 +220,7 @@ Inside `tutorials/cavity2D/`, switching between kinetic branches, collision kern
 
 - 仅注册 `DVM` 与 `LBE` 两个动理学后端名称，**不接受任何旧版别名**。
 - 非法后端、碰撞算子、松弛模型或宏观形式均会在启动阶段抛出 `FatalError`。
-- `p` 与 `kineticBoundaryP` 在密度基公式中严格作为热力学状态量（$p = \rho R T$）和动理学边界压力场使用。
+- `p` 与 `kineticBoundaryP` 在密度基公式中严格作为热力学状态量（ $`p = \rho R T`$ ）和动理学边界压力场使用。
 
 进一步阅读：[用户手册](../README.md) · [代码导读](CODE_GUIDE.md)
 
