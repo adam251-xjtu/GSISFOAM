@@ -54,7 +54,7 @@ if (macroSolve)
         volVectorField balance
         (
             fvc::ddt(rho, U) + fvc::div(checkMomentumFlux)
-          + fvc::div(sigmaTotal) - bodyForce
+          + fvc::div(sigmaTotal) + fvc::div(compactStressCorr) - bodyForce
         );
 
         momentumBalanceValue=dt*maxMacroBalance(mag(balance.primitiveField()))/(rhoScale*speedScale);
@@ -68,7 +68,9 @@ if (macroSolve)
     {
         surfaceScalarField diffusiveEnergyFlux
         (
-            fvc::interpolate((sigmaTotal & U) + qTotal) & mesh.Sf()
+            (fvc::interpolate((sigmaTotal & U) + qTotal) & mesh.Sf())
+          + (compactStressCorr & fvc::interpolate(U))
+          + compactHeatCorr
         );
         volScalarField balance
         (

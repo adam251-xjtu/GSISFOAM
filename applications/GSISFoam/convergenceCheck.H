@@ -70,7 +70,11 @@ gsisConverged =
 (
     macroResidualValue < tolerance
  && kineticResidualValue < tolerance
- && (!macroSolve || macroInnerResidualValue <= macroTolerance)
+ && (
+        !macroSolve
+     || !macroRequireConvergence
+     || macroInnerResidualValue <= macroTolerance
+    )
 );
 
 if

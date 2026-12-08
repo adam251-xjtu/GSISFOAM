@@ -326,6 +326,66 @@ volVectorField qTotal
     dimensionedVector("zeroQTotal", gsisDimensions::dimHeatFlux, vector::zero)
 );
 
+surfaceVectorField compactStressCorr
+(
+    IOobject
+    (
+        "compactStressCorr",
+        runTime.timeName(),
+        mesh,
+        IOobject::NO_READ,
+        IOobject::NO_WRITE
+    ),
+    mesh,
+    dimensionedVector("zeroCompactStressCorr", dimForce, vector::zero)
+);
+compactStressCorr.setOriented();
+
+surfaceVectorField HoTCompactStressCorr
+(
+    IOobject
+    (
+        "HoTCompactStressCorr",
+        runTime.timeName(),
+        mesh,
+        IOobject::NO_READ,
+        IOobject::NO_WRITE
+    ),
+    mesh,
+    dimensionedVector("zeroHoTCompactStressCorr", dimForce, vector::zero)
+);
+HoTCompactStressCorr.setOriented();
+
+surfaceScalarField compactHeatCorr
+(
+    IOobject
+    (
+        "compactHeatCorr",
+        runTime.timeName(),
+        mesh,
+        IOobject::NO_READ,
+        IOobject::NO_WRITE
+    ),
+    mesh,
+    dimensionedScalar("zeroCompactHeatCorr", gsisDimensions::dimHeatFlux*dimArea, 0.0)
+);
+compactHeatCorr.setOriented();
+
+surfaceScalarField HoTCompactHeatCorr
+(
+    IOobject
+    (
+        "HoTCompactHeatCorr",
+        runTime.timeName(),
+        mesh,
+        IOobject::NO_READ,
+        IOobject::NO_WRITE
+    ),
+    mesh,
+    dimensionedScalar("zeroHoTCompactHeatCorr", gsisDimensions::dimHeatFlux*dimArea, 0.0)
+);
+HoTCompactHeatCorr.setOriented();
+
 volScalarField macroResidual
 (
     IOobject

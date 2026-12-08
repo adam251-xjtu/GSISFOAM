@@ -50,6 +50,7 @@ if (macroSolve && solveMomentum)
         UEqn
      == -fvc::div(macroFluxPtr->momentumFlux())
         -fvc::div(sigmaTotal)
+        -fvc::div(compactStressCorr)
         + bodyForce
     );
 
@@ -70,7 +71,8 @@ if (macroSolve && solveEnergy)
             IOobject::NO_READ,
             IOobject::NO_WRITE
         ),
-        fvc::interpolate(sigmaTotal & U) & mesh.Sf()
+        (fvc::interpolate(sigmaTotal & U) & mesh.Sf())
+      + (compactStressCorr & fvc::interpolate(U))
     );
 
     surfaceScalarField heatPhi
@@ -83,7 +85,7 @@ if (macroSolve && solveEnergy)
             IOobject::NO_READ,
             IOobject::NO_WRITE
         ),
-        fvc::interpolate(qTotal) & mesh.Sf()
+        (fvc::interpolate(qTotal) & mesh.Sf()) + compactHeatCorr
     );
 
     fvScalarMatrix rhoEEqn

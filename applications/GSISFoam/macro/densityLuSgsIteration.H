@@ -128,7 +128,6 @@ public:
             {
                 const label f=patch.start()+pf,i=patch.faceCells()[pf];
                 scalar speed=mag(U[i] & normals[pf])+sqrt(gamma*transport_.R().value()*T[i]);
-                scalar viscosity=nu(rho[i],T[i]);
                 if (patch.coupled())
                 {
                     const scalar density=ghostRho[p][pf];
@@ -137,9 +136,15 @@ public:
                         /transport_.Cv().value();
                     speed=max(speed,mag(velocity & normals[pf])
                         +sqrt(gamma*transport_.R().value()*temperature));
-                    viscosity=max(viscosity,nu(density,temperature));
+                    const scalar viscosity=max(nu(rho[i],T[i]),nu(density,temperature));
+                    gammaFace[f]=speed+2*viscosity*mesh_.deltaCoeffs().boundaryField()[p][pf];
                 }
-                gammaFace[f]=speed+2*viscosity*mesh_.deltaCoeffs().boundaryField()[p][pf];
+                else
+                {
+                    // Non-coupled kinetic boundaries use molecular half-range flux
+                    // increments (O(sqrt(RT))), not continuum viscous wall stencils.
+                    gammaFace[f]=speed;
+                }
                 radius[i]+=gammaFace[f]*mesh_.magSf().boundaryField()[p][pf]/volume[i];
             }
         }

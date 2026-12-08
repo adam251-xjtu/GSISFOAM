@@ -23,6 +23,7 @@ Description
 #include "macro/macroFluxSchemeFactory.H"
 #include "macro/implicitMacroCorrection.H"
 #include "macro/densityLuSgsIteration.H"
+#include "macro/compactDiffusiveFlux.H"
 #include "kinetic/gsisScopedTimer.H"
 
 int main(int argc, char *argv[])

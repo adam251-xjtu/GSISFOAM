@@ -1974,10 +1974,23 @@ public:
             else current=dvmContinuousWallState
                 (face.outgoing+equilibrium-face.equilibrium,face.wallT,
                  transport_.R().value(),face.thermalType,face.heatIntoGas);
-            const scalar weight = macroWallMask_[c] ? scalar(0) : omegaProjection;
-            boundaryCache.storeWall(p,f,
-                {face.kineticWall.rho+weight*(current.rho-face.initialWall.rho),
-                 face.kineticWall.T+weight*(current.T-face.initialWall.T)},true);
+            scalar wallWeight = macroWallMask_[c] ? scalar(0) : omegaProjection;
+            const scalar dRhoWall=current.rho-face.initialWall.rho;
+            const scalar dTWall=current.T-face.initialWall.T;
+            scalar rhoWallPred=face.kineticWall.rho+wallWeight*dRhoWall;
+            scalar TWallPred=face.kineticWall.T+wallWeight*dTWall;
+            for (label trial=0; trial<30 && (!(rhoWallPred>0) || !(TWallPred>=minTemperature_)); ++trial)
+            {
+                wallWeight*=0.5;
+                rhoWallPred=face.kineticWall.rho+wallWeight*dRhoWall;
+                TWallPred=face.kineticWall.T+wallWeight*dTWall;
+            }
+            if (!(rhoWallPred>0) || !(TWallPred>=minTemperature_))
+            {
+                rhoWallPred=face.kineticWall.rho;
+                TWallPred=face.kineticWall.T;
+            }
+            boundaryCache.storeWall(p,f,{rhoWallPred,TWallPred},true);
         }
         volScalarField rhoFeedback
         (

@@ -3,11 +3,30 @@
 mu = gsisTransport.mu(T);
 kappa = gsisTransport.kappa(T);
 
-sigmaNSF = -2.0*mu*dev(symm(fvc::grad(U)));
-qNSF = -kappa*fvc::grad(T);
+{
+    const volTensorField gradU(fvc::grad(U));
+    const volVectorField gradT(fvc::grad(T));
 
-sigmaNSF.correctBoundaryConditions();
-qNSF.correctBoundaryConditions();
+    sigmaNSF = -2.0*mu*dev(symm(gradU));
+    qNSF = -kappa*gradT;
+
+    sigmaNSF.correctBoundaryConditions();
+    qNSF.correctBoundaryConditions();
+
+    surfaceVectorField compactStressCorrRaw(compactStressCorr);
+    surfaceScalarField compactHeatCorrRaw(compactHeatCorr);
+    computeCompactDiffusiveCorrection
+    (
+        mesh, mu, kappa, U, T, gradU, gradT,
+        compactStressCorrRaw, compactHeatCorrRaw
+    );
+    HoTCompactStressCorr =
+        (1.0 - alphaHoT)*HoTCompactStressCorr - alphaHoT*compactStressCorrRaw;
+    HoTCompactHeatCorr =
+        (1.0 - alphaHoT)*HoTCompactHeatCorr - alphaHoT*compactHeatCorrRaw;
+    compactStressCorr = compactStressCorrRaw + HoTCompactStressCorr;
+    compactHeatCorr = compactHeatCorrRaw + HoTCompactHeatCorr;
+}
 
 volSymmTensorField HoTSigmaRaw
 (

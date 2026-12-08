@@ -10,11 +10,13 @@ const volScalarField luMassResidual
 const volVectorField luMomentumResidual
 (
     -fvc::ddt(rho,U)-fvc::div(macroFluxPtr->momentumFlux())
-    -fvc::div(sigmaTotal)+bodyForce
+    -fvc::div(sigmaTotal)-fvc::div(compactStressCorr)+bodyForce
 );
 const surfaceScalarField luDiffusiveEnergyFlux
 (
-    fvc::interpolate((sigmaTotal & U)+qTotal) & mesh.Sf()
+    (fvc::interpolate((sigmaTotal & U)+qTotal) & mesh.Sf())
+  + (compactStressCorr & fvc::interpolate(U))
+  + compactHeatCorr
 );
 const volScalarField luEnergyResidual
 (

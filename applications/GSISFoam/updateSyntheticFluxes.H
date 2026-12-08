@@ -2,8 +2,19 @@
 // kinetic departure remains fixed. Kinetic patches supply the total wall flux.
 mu = gsisTransport.mu(T);
 kappa = gsisTransport.kappa(T);
-sigmaNSF = -2.0*mu*dev(symm(fvc::grad(U)));
-qNSF = -kappa*fvc::grad(T);
+{
+    const volTensorField gradU(fvc::grad(U));
+    const volVectorField gradT(fvc::grad(T));
+    sigmaNSF = -2.0*mu*dev(symm(gradU));
+    qNSF = -kappa*gradT;
+    computeCompactDiffusiveCorrection
+    (
+        mesh, mu, kappa, U, T, gradU, gradT,
+        compactStressCorr, compactHeatCorr
+    );
+    compactStressCorr += HoTCompactStressCorr;
+    compactHeatCorr += HoTCompactHeatCorr;
+}
 sigmaTotal = sigmaNSF + HoTSigma;
 qTotal = qNSF + HoTq;
 
