@@ -23,6 +23,8 @@ class dvmKineticSolver
     public kineticSolverBase,
     private discreteBoltzmannCollision
 {
+    friend class dvmNumericsTest;
+
     struct macroBoundaryFace
     {
         label cell = -1;

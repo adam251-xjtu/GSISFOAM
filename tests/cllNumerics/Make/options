@@ -1,4 +1,10 @@
-EXE_INC = -I../../solver/GSISBoundaryConditions \
+EXE_INC = \
+    -I../../applications/GSISFoam \
+    -I../../applications/GSISFoam/kinetic \
+    -I../../src/GSISKineticBoundaryConditions \
     -I$(LIB_SRC)/finiteVolume/lnInclude \
     -I$(LIB_SRC)/meshTools/lnInclude
-EXE_LIBS = -lfiniteVolume -lmeshTools
+
+EXE_LIBS = \
+    -lfiniteVolume \
+    -lmeshTools

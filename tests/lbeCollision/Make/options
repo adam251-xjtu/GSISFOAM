@@ -1,9 +1,12 @@
 EXE_INC = \
-    -I../../solver/GSISFOAM/kinetic \
+    -I../../applications/GSISFoam \
+    -I../../applications/GSISFoam/kinetic \
+    -I../../src/GSISKineticBoundaryConditions \
     -I$(LIB_SRC)/finiteVolume/lnInclude \
     -I$(LIB_SRC)/meshTools/lnInclude \
     $(if $(FFTW_INC_DIR),-I$(FFTW_INC_DIR))
 
 EXE_LIBS = \
-    -lfiniteVolume -lmeshTools \
+    -lfiniteVolume \
+    -lmeshTools \
     $(if $(FFTW_LIB_DIR),-L$(FFTW_LIB_DIR)) -lfftw3

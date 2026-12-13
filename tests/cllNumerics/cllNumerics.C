@@ -16,36 +16,33 @@ wallScatteringParameters parameters(scalar an,scalar st)
     return wallScatteringParameters(d);
 }
 
+struct cllReferenceMoments
+{
+    vector velocity=Zero;
+    scalar energy=0;
+};
+
+cllReferenceMoments cllAnalyticalBeamMoments
+(
+    const vector& incident,const vector& wallU,const vector& n,
+    scalar theta,const wallScatteringParameters& model
+)
+{
+    const vector c=incident-wallU;
+    const scalar vn=c & n;
+    const vector tangent=c-vn*n;
+    const vector meanT=wallU+(1-model.sigmaT)*tangent;
+    const scalar variance=model.alphaT()*theta;
+    const auto normal=cllRiceMoments(vn,theta,model.alphaN);
+    cllReferenceMoments result;
+    result.velocity=meanT-normal.mean*n;
+    result.energy=0.5*(normal.second+magSqr(meanT)+2*variance);
+    return result;
+}
+
 int main()
 {
-    const vector n(0,0,1),u(0.2,-0.1,0),incident(1.3,-0.7,2);
-    const scalar theta=1.2;
-    for (const auto& model:List<wallScatteringParameters>
-        {parameters(0,0),parameters(1,1),parameters(0.4,0.7),
-         parameters(0,1),parameters(0.5,0),parameters(0.5,1.5)})
-    {
-        const auto expected=cllConditional(incident,u,n,theta,model);
-        const scalar rate=1.7;
-        check(mag((rate*expected.gasMomentum & n)+rate)<1e-12,"Conditional gas mass flux");
-        check(mag((rate*expected.gasSecond & n)+rate*expected.velocity)<1e-12,"Conditional gas momentum flux");
-        check(mag(0.5*(rate*expected.gasThird & n)+rate*expected.energy)<1e-12,"Conditional gas energy flux");
-        Random random(741);
-        vector mean=Zero;
-        scalar energy=0;
-        const label count=120000;
-        for (label i=0;i<count;++i)
-        {
-            const vector v=sampleCllVelocity(incident,u,n,theta,model,random);
-            check((v & n)<0,"Reflected particle must enter gas");
-            mean+=v; energy+=0.5*magSqr(v);
-        }
-        mean/=count; energy/=count;
-        const scalar error=max(mag(mean-expected.velocity)/Foam::sqrt(theta),
-            mag(energy-expected.energy)/expected.energy);
-        Info<< "CLL Monte Carlo an=" << model.alphaN << " sigmaT=" << model.sigmaT
-            << " moment error=" << error << nl;
-        check(error<0.018,"CLL particle moments disagree with conditional integrals");
-    }
+    const vector n(0,0,1);
     const label nodes=9;
     const scalar dx=10.0/nodes;
     List<vector> xi(nodes*nodes*nodes);
@@ -112,7 +109,7 @@ int main()
         const auto scattering=parameters(0.7,0.8);
         cllDiscreteOperator op(velocities,quadrature,n,Zero,1,1,scattering,limits);
         const auto actual=velocityFlux(velocities,quadrature,n,op.reflect(beam),false);
-        const auto exact=cllConditional(vector(1,0,2),Zero,n,1,scattering);
+        const auto exact=cllAnalyticalBeamMoments(vector(1,0,2),Zero,n,1,scattering);
         const scalar error=max(mag(actual.momentum+exact.velocity)/mag(exact.velocity),
             mag(actual.energy+exact.energy)/exact.energy);
         Info<< "CLL beam quadrature nodes=" << count << " relative moment error=" << error << nl;

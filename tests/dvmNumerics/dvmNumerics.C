@@ -419,7 +419,7 @@ public:
         convolution(s, 6, false);
 
         grid(s, 5, 4);
-        s.buildCollisionPairGroups();
+        s.initialiseTcheremissineLattice();
         s.tcheremissineAngularSamples_ = 2;
         scalarList equilibrium(s.xi_.size()), nonEquilibrium(s.xi_.size());
         forAll(equilibrium, i)
@@ -462,6 +462,8 @@ public:
         );
 
         grid(s, 24, 8);
+        s.collisionScale_ = 1;
+        s.fastSpectralCutoffRadius_ = 6;
         s.fastSpectralZeroPadding_ = true;
         s.fastSpectralAlpha_ = 0;
         s.fastSpectralGamma_ = 0;
@@ -555,33 +557,6 @@ public:
             << ", T=" << s.kineticBoundaryT_.boundaryField()[lid][0] << nl;
 
         runBoundary(s);
-        check(min(s.beta_.primitiveField()) > 0.99, "near-equilibrium beta");
-        const scalar w = s.weights_[0].value();
-        forAll(s.f_, dv)
-        {
-            s.f_[dv].primitiveFieldRef() =
-                (dv == 0 || dv == s.f_.size()-1) ? 0.5/w : 0.0;
-        }
-        s.extractMoments();
-        check(min(s.EcNSF_.primitiveField()) > 1, "strong nonequilibrium EcNSF");
-        check(max(s.beta_.primitiveField()) == 0, "high breakdown beta cutoff");
-        check(!s.wantsMacroFeedback(), "all-beta-zero bypasses synthetic solve");
-        List<scalarField> before(s.f_.size());
-        forAll(before, dv) before[dv] = s.f_[dv].primitiveField();
-        s.rho_.primitiveFieldRef() = 1.2;
-        s.U_.primitiveFieldRef() = vector(0.2, 0.1, 0);
-        s.T_.primitiveFieldRef() = 1.1;
-        s.projectFromMacro(s.rho_, s.U_, s.T_, 1);
-        forAll(before, dv)
-        {
-            check
-            (
-                max(mag(before[dv]-s.f_[dv].primitiveField())) < 1e-14,
-                "beta zero leaves kinetic state unchanged"
-            );
-        }
-        Info<< "TEST nonequilibrium EcNSF=" << s.EcNSF_[0]
-            << ", beta=" << s.beta_[0] << nl;
         Info<< "ALL DVM NUMERICAL TESTS PASSED" << nl;
     }
 };

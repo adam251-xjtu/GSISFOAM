@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restore OpenFOAM dynamic library paths if macOS SIP stripped DYLD_LIBRARY_PATH
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${DYLD_LIBRARY_PATH:-}" ] && [ -n "${WM_PROJECT_DIR:-}" ]; then
+    set +u
+    # shellcheck disable=SC1091
+    . "$WM_PROJECT_DIR/etc/bashrc" >/dev/null 2>&1 || true
+    set -u
+fi
+
+export GSIS_PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$GSIS_PROJECT_DIR/etc/environment"
+
+TESTS=(
+    "dvmNumerics:gsisDvmNumericsTest"
+    "lbeCollision:gsisLbeCollisionTest"
+    "cllNumerics:gsisCllNumericsTest"
+    "boundaryLifecycle:gsisBoundaryLifecycleTest"
+    "gsisAccelerationNumerics:gsisAccelerationNumericsTest"
+)
+
+for entry in "${TESTS[@]}"; do
+    dir="${entry%%:*}"
+    exe="${entry##*:}"
+    printf '\n=== Building %s (%s) ===\n' "$dir" "$exe"
+    wmake -j "${WM_NCOMPPROCS:-4}" "$GSIS_PROJECT_DIR/tests/$dir"
+done
+
+# Prepare a temporary cavity2D mesh for case-based unit tests
+TEST_CASE="$(mktemp -d "${TMPDIR:-/tmp}/gsis_unit_case.XXXXXX")"
+trap 'rm -rf "$TEST_CASE"' EXIT
+cp -R "$GSIS_PROJECT_DIR/tutorials/cavity2D/." "$TEST_CASE/"
+(cd "$TEST_CASE" && ./Allclean && blockMesh >/dev/null)
+
+printf '\n=== Running gsisDvmNumericsTest ===\n'
+"$FOAM_USER_APPBIN/gsisDvmNumericsTest" -case "$TEST_CASE"
+
+printf '\n=== Running gsisLbeCollisionTest ===\n'
+"$FOAM_USER_APPBIN/gsisLbeCollisionTest"
+
+printf '\n=== Running gsisCllNumericsTest ===\n'
+"$FOAM_USER_APPBIN/gsisCllNumericsTest"
+
+printf '\n=== Running gsisBoundaryLifecycleTest ===\n'
+"$FOAM_USER_APPBIN/gsisBoundaryLifecycleTest" -case "$TEST_CASE"
+
+printf '\n=== Running gsisAccelerationNumericsTest ===\n'
+"$FOAM_USER_APPBIN/gsisAccelerationNumericsTest"
+
+printf '\nAll 5 GSISOpenFOAM unit tests PASSED.\n'

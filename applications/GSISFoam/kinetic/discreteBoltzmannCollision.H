@@ -12,8 +12,6 @@ namespace Foam
 {
 
 // Shared velocity quadrature and full collision kernels for DVM and LBE.
-// Sources use the distribution's velocity ordering. Conservation is defined
-// by weighted sums against 1, xi_x, xi_y, xi_z and |xi|^2.
 class discreteBoltzmannCollision
 {
 protected:
@@ -62,7 +60,10 @@ protected:
     label spectralPaddedN_ = 0;
     Switch fastSpectralZeroPadding_ = true;
     Switch fastSpectralConservationCorrection_ = true;
-    List<DynamicList<collisionPairState>> collisionPairGroups_;
+    scalarField xiMagSqr_;
+    vector tchOrigin_ = vector::zero;
+    scalar tchDv_ = 1.0;
+    scalar tchInvDv_ = 1.0;
     List<vector> spectralDirections_;
     scalarList spectralDirectionWeights_;
     List<scalarField> spectralPhi_;
@@ -171,107 +172,115 @@ protected:
         return true;
     }
 
-    label pairGroupIndex(const label first, const label second) const
+    void initialiseTcheremissineLattice()
     {
-        const label n = nXiPerDim_;
-        const label sumN = 2*n - 1;
-        const label firstI = first/(n*n);
-        const label firstJ = (first/n)%n;
-        const label firstK = first%n;
-        const label secondI = second/(n*n);
-        const label secondJ = (second/n)%n;
-        const label secondK = second%n;
-
-        return
-            ((firstI + secondI)*sumN + firstJ + secondJ)*sumN
-          + firstK + secondK;
-    }
-
-    // Equal index sums identify pairs with equal total momentum on this grid.
-    // Energy compatibility is imposed separately during post-collision projection.
-    void buildCollisionPairGroups()
-    {
-        const label sumN = 2*nXiPerDim_ - 1;
-        collisionPairGroups_.setSize(sumN*sumN*sumN);
-
-        forAll(xi_, first)
+        xiMagSqr_.setSize(xi_.size());
+        forAll(xi_, i)
         {
-            for (label second = first; second < xi_.size(); ++second)
-            {
-                collisionPairGroups_[pairGroupIndex(first, second)].append
-                (
-                    collisionPairState
-                    (
-                        first,
-                        second,
-                        magSqr(xi_[first]) + magSqr(xi_[second])
-                    )
-                );
-            }
+            xiMagSqr_[i] = magSqr(xi_[i]);
+        }
+
+        if (nXiPerDim_ > 1 && xi_.size() == nXiPerDim_*nXiPerDim_*nXiPerDim_)
+        {
+            tchOrigin_ = xi_[0];
+            tchDv_ = xi_[1].z() - xi_[0].z();
+            tchInvDv_ = 1.0/max(mag(tchDv_), VSMALL);
         }
     }
 
-    // Choose an exact-energy pair or interpolate between energy-bracketing
-    // pairs within the same momentum group. Never mix momentum groups.
     bool projectPostCollisionPair
     (
-        const label groupi,
+        const label sx,
+        const label sy,
+        const label sz,
         const vector& postFirst,
-        const vector& postSecond,
         const scalar targetEnergy,
         collisionPairState& lower,
         collisionPairState& upper,
         scalar& interpolation
     ) const
     {
-        const DynamicList<collisionPairState>& candidates =
-            collisionPairGroups_[groupi];
+        const label n = nXiPerDim_;
+        const label n2 = n*n;
+        const scalar tolerance = 100.0*SMALL*(mag(targetEnergy) + 1.0);
+
+        const scalar fx = (postFirst.x() - tchOrigin_.x())*tchInvDv_;
+        const scalar fy = (postFirst.y() - tchOrigin_.y())*tchInvDv_;
+        const scalar fz = (postFirst.z() - tchOrigin_.z())*tchInvDv_;
 
         bool foundLower = false;
         bool foundUpper = false;
+        bool foundExact = false;
         scalar lowerDistance = GREAT;
         scalar upperDistance = GREAT;
         scalar exactDistance = GREAT;
-        bool foundExact = false;
         collisionPairState nearestExact;
-        const scalar tolerance = 100.0*SMALL*(mag(targetEnergy) + 1.0);
 
-        forAll(candidates, candidatei)
+        auto scanBox = [&](const label axMin, const label axMax,
+                           const label ayMin, const label ayMax,
+                           const label azMin, const label azMax)
         {
-            const collisionPairState& candidate = candidates[candidatei];
-            const scalar delta = candidate.energy - targetEnergy;
-            const scalar distance = min
-            (
-                magSqr(xi_[candidate.first] - postFirst)
-              + magSqr(xi_[candidate.second] - postSecond),
-                magSqr(xi_[candidate.second] - postFirst)
-              + magSqr(xi_[candidate.first] - postSecond)
-            );
+            const label xLo = max(label(0), max(axMin, sx - (n - 1)));
+            const label xHi = min(n - 1, min(axMax, sx));
+            const label yLo = max(label(0), max(ayMin, sy - (n - 1)));
+            const label yHi = min(n - 1, min(ayMax, sy));
+            const label zLo = max(label(0), max(azMin, sz - (n - 1)));
+            const label zHi = min(n - 1, min(azMax, sz));
 
-            if (mag(delta) <= tolerance && distance < exactDistance)
+            for (label ax = xLo; ax <= xHi; ++ax)
             {
-                nearestExact = candidate;
-                exactDistance = distance;
-                foundExact = true;
-            }
+                const label bx = sx - ax;
+                for (label ay = yLo; ay <= yHi; ++ay)
+                {
+                    const label by = sy - ay;
+                    const label pBase = ax*n2 + ay*n;
+                    const label qBase = bx*n2 + by*n;
+                    for (label az = zLo; az <= zHi; ++az)
+                    {
+                        const label p = pBase + az;
+                        const label q = qBase + (sz - az);
+                        const scalar candEnergy = xiMagSqr_[p] + xiMagSqr_[q];
+                        const scalar delta = candEnergy - targetEnergy;
+                        const scalar distance = 2.0*magSqr(xi_[p] - postFirst);
 
-            if (delta < -tolerance && distance < lowerDistance)
-            {
-                lower = candidate;
-                lowerDistance = distance;
-                foundLower = true;
+                        if (mag(delta) <= tolerance && distance < exactDistance)
+                        {
+                            nearestExact = collisionPairState(p, q, candEnergy);
+                            exactDistance = distance;
+                            foundExact = true;
+                        }
+                        else if (delta < -tolerance && distance < lowerDistance)
+                        {
+                            lower = collisionPairState(p, q, candEnergy);
+                            lowerDistance = distance;
+                            foundLower = true;
+                        }
+                        else if (delta > tolerance && distance < upperDistance)
+                        {
+                            upper = collisionPairState(p, q, candEnergy);
+                            upperDistance = distance;
+                            foundUpper = true;
+                        }
+                    }
+                }
             }
+        };
 
-            if (delta > tolerance && distance < upperDistance)
-            {
-                upper = candidate;
-                upperDistance = distance;
-                foundUpper = true;
-            }
+        // Pass 1: O(1) 2x2x2 surrounding lattice cell
+        const label bx0 = label(std::floor(fx));
+        const label by0 = label(std::floor(fy));
+        const label bz0 = label(std::floor(fz));
+        scanBox(bx0, bx0 + 1, by0, by0 + 1, bz0, bz0 + 1);
+
+        // Pass 2 (rare boundary fallback): O(1) 3x3x3 neighborhood
+        if (!foundExact && (!foundLower || !foundUpper))
+        {
+            const label rx = label(std::llround(fx));
+            const label ry = label(std::llround(fy));
+            const label rz = label(std::llround(fz));
+            scanBox(rx - 1, rx + 1, ry - 1, ry + 1, rz - 1, rz + 1);
         }
 
-        // Use a local bracketing pair when closer than an exact-energy pair.
-        // An exact-energy candidate always exists (the incoming pair).
         if (foundExact)
         {
             if
@@ -298,9 +307,6 @@ protected:
         return interpolation >= 0.0 && interpolation <= 1.0;
     }
 
-    // With no perturbation, evaluate the nonlinear pair collision integral.
-    // With a perturbation, differentiate each distribution product at the
-    // reference; optional sparse rows cache that same linearized operator.
     scalarField tcheremissineCollision
     (
         const scalarList& distribution,
@@ -308,227 +314,229 @@ protected:
         List<Map<scalar>>* jacobian = nullptr
     ) const
     {
-        scalarField source(xi_.size(), 0.0);
+        const label nv = xi_.size();
+        scalarField source(nv, 0.0);
+        if (collisionScale_ == 0.0 || nv == 0)
+        {
+            return source;
+        }
+
         const label nTheta = tcheremissineAngularSamples_;
         const label nPhi = 2*nTheta;
+        const label nAng = nTheta*nPhi;
         const scalar dOmega =
-            4.0*constant::mathematical::pi/(nTheta*nPhi);
+            4.0*constant::mathematical::pi/scalar(nAng);
         const scalar pairSamplingWeight =
             scalar(tcheremissinePairStride_);
 
-        forAll(xi_, first)
+        // Precompute angular quadrature weights/trig once per call
+        List<scalar> angMu(nAng);
+        List<scalar> angSinCos(nAng);
+        List<scalar> angSinSin(nAng);
         {
-            for (label second = first; second < xi_.size(); ++second)
+            label a = 0;
+            for (label thetaIndex = 0; thetaIndex < nTheta; ++thetaIndex)
             {
-                const label pairOrdinal =
-                    first*xi_.size() + second;
+                const scalar mu = 1.0 - 2.0*(thetaIndex + 0.5)/nTheta;
+                const scalar sinTheta = Foam::sqrt(max(1.0 - sqr(mu), 0.0));
+                for (label phiIndex = 0; phiIndex < nPhi; ++phiIndex)
+                {
+                    const scalar phi =
+                        constant::mathematical::twoPi*(phiIndex + 0.5)/nPhi;
+                    angMu[a] = mu;
+                    angSinCos[a] = sinTheta*Foam::cos(phi);
+                    angSinSin[a] = sinTheta*Foam::sin(phi);
+                    ++a;
+                }
+            }
+        }
 
+        // Precompute log(f) and 1/w once per call (exact identity for log-product interpolation)
+        const scalar logMinProd = std::log(minimumCollisionProduct_);
+        scalarField logDist(nv);
+        scalarField invWeights(nv);
+        scalarField rawWeights(nv);
+        for (label i = 0; i < nv; ++i)
+        {
+            logDist[i] = distribution[i] > 0.0 ? std::log(distribution[i]) : -1e30;
+            rawWeights[i] = weights_[i].value();
+            invWeights[i] = 1.0/rawWeights[i];
+        }
+
+        const bool isMaxwell = (collisionExponent_ == 0.0);
+        const label n = nXiPerDim_;
+        const label n2 = n*n;
+
+        for (label first = 0; first < nv; ++first)
+        {
+            const label i1 = first/n2;
+            const label j1 = (first/n)%n;
+            const label k1 = first%n;
+            const vector& xiFirst = xi_[first];
+            const scalar fFirst = distribution[first];
+            const scalar wFirst = rawWeights[first];
+            const scalar invWFirst = invWeights[first];
+            const scalar eFirst = xiMagSqr_[first];
+
+            for (label second = first + 1; second < nv; ++second)
+            {
+                const label pairOrdinal = first*nv + second;
                 if (pairOrdinal % tcheremissinePairStride_)
                 {
                     continue;
                 }
 
-                const scalar fFirst = distribution[first];
                 const scalar fSecond = distribution[second];
                 const scalar preProduct = perturbation
                   ? fFirst*(*perturbation)[second]
                    +fSecond*(*perturbation)[first]
                   : fFirst*fSecond;
-                const vector relative = xi_[first] - xi_[second];
-                const scalar relativeMagnitude = mag(relative);
+                const vector relative = xiFirst - xi_[second];
+                const scalar relativeMagSqr = magSqr(relative);
 
-                if
-                (
-                    relativeMagnitude <= VSMALL
-                 || collisionScale_ == 0.0
-                )
+                if (relativeMagSqr <= VSMALL*VSMALL)
                 {
                     continue;
                 }
 
-                const vector relativeHat = relative/relativeMagnitude;
+                const scalar relativeMagnitude = std::sqrt(relativeMagSqr);
+                const scalar invRelMag = 1.0/relativeMagnitude;
+                const vector relativeHat = relative*invRelMag;
                 vector referenceAxis(1, 0, 0);
-
                 if (mag(relativeHat.x()) > 0.8)
                 {
                     referenceAxis = vector(0, 1, 0);
                 }
 
-                const vector tangent1 =
-                    (relativeHat ^ referenceAxis)
-                   /(mag(relativeHat ^ referenceAxis) + VSMALL);
+                const vector t1Raw = relativeHat ^ referenceAxis;
+                const vector tangent1 = t1Raw/(mag(t1Raw) + VSMALL);
                 const vector tangent2 = relativeHat ^ tangent1;
-                const vector centre = 0.5*(xi_[first] + xi_[second]);
-                const scalar kernel =
-                    collisionScale_
-                   *Foam::pow(relativeMagnitude, collisionExponent_);
-                const scalar pairMultiplicity =
-                    first == second ? 1.0 : 2.0;
+                const vector centre = 0.5*(xiFirst + xi_[second]);
+                const scalar halfRel = 0.5*relativeMagnitude;
+                const scalar kernel = isMaxwell
+                  ? collisionScale_
+                  : collisionScale_*Foam::pow(relativeMagnitude, collisionExponent_);
                 const scalar pairWeight =
-                    pairSamplingWeight
-                   *pairMultiplicity
-                   *weights_[first].value()
-                   *weights_[second].value();
+                    pairSamplingWeight*2.0*wFirst*rawWeights[second];
+                const scalar baseFactor = 0.25*kernel*pairWeight*dOmega;
 
-                const label groupi = pairGroupIndex(first, second);
+                const label sx = i1 + second/n2;
+                const label sy = j1 + (second/n)%n;
+                const label sz = k1 + second%n;
+                const scalar postEnergy = eFirst + xiMagSqr_[second];
 
-                for (label thetaIndex = 0; thetaIndex < nTheta; ++thetaIndex)
+                for (label a = 0; a < nAng; ++a)
                 {
-                    const scalar mu =
-                        1.0 - 2.0*(thetaIndex + 0.5)/nTheta;
-                    const scalar sinTheta =
-                        Foam::sqrt(max(1.0 - sqr(mu), 0.0));
+                    const vector outgoingDirection =
+                        angMu[a]*relativeHat
+                      + angSinCos[a]*tangent1
+                      + angSinSin[a]*tangent2;
+                    const vector postFirst = centre + halfRel*outgoingDirection;
 
-                    for (label phiIndex = 0; phiIndex < nPhi; ++phiIndex)
-                    {
-                        const scalar phi =
-                            constant::mathematical::twoPi
-                           *(phiIndex + 0.5)/nPhi;
-                        const vector outgoingDirection =
-                            mu*relativeHat
-                          + sinTheta
-                           *(
-                                Foam::cos(phi)*tangent1
-                              + Foam::sin(phi)*tangent2
-                            );
-                        const vector postFirst =
-                            centre + 0.5*relativeMagnitude*outgoingDirection;
-                        const vector postSecond =
-                            centre - 0.5*relativeMagnitude*outgoingDirection;
-                        const scalar postEnergy =
-                            magSqr(postFirst) + magSqr(postSecond);
+                    collisionPairState lower;
+                    collisionPairState upper;
+                    scalar interpolation = 0.0;
 
-                        collisionPairState lower;
-                        collisionPairState upper;
-                        scalar interpolation = 0.0;
-
-                        if
+                    if
+                    (
+                        !projectPostCollisionPair
                         (
-                            !projectPostCollisionPair
-                            (
-                                groupi,
-                                postFirst,
-                                postSecond,
-                                postEnergy,
-                                lower,
-                                upper,
-                                interpolation
-                            )
+                            sx,
+                            sy,
+                            sz,
+                            postFirst,
+                            postEnergy,
+                            lower,
+                            upper,
+                            interpolation
                         )
-                        {
-                            continue;
-                        }
+                    )
+                    {
+                        continue;
+                    }
 
-                        const scalar productLower =
-                            max
-                            (
-                                distribution[lower.first]
-                               *distribution[lower.second],
-                                minimumCollisionProduct_
-                            );
-                        const scalar productUpper =
-                            max
-                            (
-                                distribution[upper.first]
-                               *distribution[upper.second],
-                                minimumCollisionProduct_
-                            );
-                        scalar postProduct =
-                            Foam::exp
-                            (
-                                (1.0 - interpolation)*Foam::log(productLower)
-                              + interpolation*Foam::log(productUpper)
-                            );
-                        if (jacobian)
+                    const scalar logLower =
+                        max(logDist[lower.first] + logDist[lower.second], logMinProd);
+                    const scalar logUpper =
+                        max(logDist[upper.first] + logDist[upper.second], logMinProd);
+                    scalar postProduct =
+                        std::exp
+                        (
+                            (1.0 - interpolation)*logLower
+                          + interpolation*logUpper
+                        );
+                    if (jacobian)
+                    {
+                        const label ids[6] =
                         {
-                            // Assemble the fixed-reference Jacobian once. Each
-                            // collision contributes at most six rows/columns.
-                            const label ids[6] =
+                            first, second, lower.first, lower.second,
+                            upper.first, upper.second
+                        };
+                        const scalar lo = 1.0 - interpolation;
+                        const scalar hi = interpolation;
+                        const scalar lowerActive =
+                            distribution[lower.first]*distribution[lower.second]
+                            > minimumCollisionProduct_ ? lo : 0.0;
+                        const scalar upperActive =
+                            distribution[upper.first]*distribution[upper.second]
+                            > minimumCollisionProduct_ ? hi : 0.0;
+                        const scalar coefficients[6] =
+                        {
+                            -fSecond, -fFirst,
+                            postProduct*lowerActive/distribution[lower.first],
+                            postProduct*lowerActive/distribution[lower.second],
+                            postProduct*upperActive/distribution[upper.first],
+                            postProduct*upperActive/distribution[upper.second]
+                        };
+                        const scalar signs[6] = {1, 1, -lo, -lo, -hi, -hi};
+                        for (label row = 0; row < 6; ++row)
+                        {
+                            if (signs[row] == 0) continue;
+                            auto& entries = (*jacobian)[ids[row]];
+                            const scalar rowScale =
+                                baseFactor*signs[row]*invWeights[ids[row]];
+                            for (label col = 0; col < 6; ++col)
                             {
-                                first, second, lower.first, lower.second,
-                                upper.first, upper.second
-                            };
-                            const scalar lo = 1-interpolation, hi = interpolation;
-                            const scalar lowerActive =
-                                distribution[lower.first]*distribution[lower.second]
-                                > minimumCollisionProduct_ ? lo : 0;
-                            const scalar upperActive =
-                                distribution[upper.first]*distribution[upper.second]
-                                > minimumCollisionProduct_ ? hi : 0;
-                            const scalar coefficients[6] =
-                            {
-                                -fSecond, -fFirst,
-                                postProduct*lowerActive/distribution[lower.first],
-                                postProduct*lowerActive/distribution[lower.second],
-                                postProduct*upperActive/distribution[upper.first],
-                                postProduct*upperActive/distribution[upper.second]
-                            };
-                            const scalar signs[6] = {1, 1, -lo, -lo, -hi, -hi};
-                            const scalar scale = 0.25*kernel*pairWeight*dOmega;
-                            for (label row=0; row<6; ++row)
-                            {
-                                if (signs[row] == 0) continue;
-                                auto& entries = (*jacobian)[ids[row]];
-                                const scalar rowScale = scale*signs[row]
-                                    /weights_[ids[row]].value();
-                                for (label col=0; col<6; ++col)
-                                {
-                                    const scalar value = rowScale*coefficients[col];
-                                    if (value == 0) continue;
-                                    auto iter = entries.find(ids[col]);
-                                    if (iter == entries.end()) entries.insert(ids[col], value);
-                                    else iter() += value;
-                                }
+                                const scalar value = rowScale*coefficients[col];
+                                if (value == 0) continue;
+                                auto iter = entries.find(ids[col]);
+                                if (iter == entries.end()) entries.insert(ids[col], value);
+                                else iter() += value;
                             }
-                            continue;
                         }
-                        if (perturbation)
+                        continue;
+                    }
+                    if (perturbation)
+                    {
+                        const auto logDerivative =
+                            [&](const collisionPairState& pair)
                         {
-                            // Derivative of the log-interpolated pair product
-                            // at M0, including the existing product floor.
-                            const auto logDerivative =
-                                [&](const collisionPairState& pair)
-                            {
-                                const scalar a = distribution[pair.first];
-                                const scalar b = distribution[pair.second];
-                                return a*b > minimumCollisionProduct_
-                                  ? (*perturbation)[pair.first]/a
-                                   +(*perturbation)[pair.second]/b
-                                  : scalar(0);
-                            };
-                            postProduct *=
-                                (1-interpolation)*logDerivative(lower)
-                              + interpolation*logDerivative(upper);
-                        }
-                        const scalar strength =
-                            0.25
-                           *kernel
-                           *pairWeight
-                           *dOmega
-                           *(postProduct - preProduct);
+                            const scalar aVal = distribution[pair.first];
+                            const scalar bVal = distribution[pair.second];
+                            return aVal*bVal > minimumCollisionProduct_
+                              ? (*perturbation)[pair.first]/aVal
+                               +(*perturbation)[pair.second]/bVal
+                              : scalar(0);
+                        };
+                        postProduct *=
+                            (1.0 - interpolation)*logDerivative(lower)
+                          + interpolation*logDerivative(upper);
+                    }
+                    const scalar strength = baseFactor*(postProduct - preProduct);
 
-                        source[first] +=
-                            strength/weights_[first].value();
-                        source[second] +=
-                            strength/weights_[second].value();
+                    source[first] += strength*invWFirst;
+                    source[second] += strength*invWeights[second];
 
-                        const scalar lowerWeight = 1.0 - interpolation;
-                        source[lower.first] -=
-                            lowerWeight*strength
-                           /weights_[lower.first].value();
-                        source[lower.second] -=
-                            lowerWeight*strength
-                           /weights_[lower.second].value();
+                    const scalar lowerWeight = 1.0 - interpolation;
+                    source[lower.first] -= lowerWeight*strength*invWeights[lower.first];
+                    source[lower.second] -= lowerWeight*strength*invWeights[lower.second];
 
-                        if (interpolation > 0.0)
-                        {
-                            source[upper.first] -=
-                                interpolation*strength
-                               /weights_[upper.first].value();
-                            source[upper.second] -=
-                                interpolation*strength
-                               /weights_[upper.second].value();
-                        }
+                    if (interpolation > 0.0)
+                    {
+                        source[upper.first] -=
+                            interpolation*strength*invWeights[upper.first];
+                        source[upper.second] -=
+                            interpolation*strength*invWeights[upper.second];
                     }
                 }
             }
@@ -825,9 +833,6 @@ protected:
         return fHat;
     }
 
-    // Direction-separated gain/loss convolutions. Supplying a reference adds
-    // both bilinear cross terms required by the LBE linearization.
-    // FFT ordering and normalization must agree with velocitySpectrum().
     scalarField fastSpectralCollision
     (
         const scalarList& distribution,
@@ -934,8 +939,6 @@ protected:
         return source;
     }
 
-    // Cache reference-only Fourier products or the direct sparse Jacobian.
-    // This cache is valid only for the current grid, kernel parameters and M0.
     void prepareLinearization(const scalarList& reference)
     {
         if (collisionOperator_ == "fastSpectral")
@@ -983,7 +986,6 @@ protected:
         }
     }
 
-    // The discrete derivative is applied to signed g, with zero source at g=0.
     scalarField linearizedCollision
     (
         const scalarList& reference,
@@ -1007,9 +1009,6 @@ protected:
         return source;
     }
 
-    // Subtract the invariant-basis component so all five weighted source
-    // moments vanish. Scaling the basis improves the 5x5 system conditioning.
-    // This correction alone is not a positivity constraint.
     void correctCollisionMoments(scalarField& source) const
     {
         const scalar velocityScale =
@@ -1169,7 +1168,7 @@ protected:
         )
         {
             FatalIOErrorInFunction(properties)
-                << "collisionOperator must be relaxation, tcheremissine or "
+                << "collisionOperator must be relaxation, tcheremissine, or "
                 << "fastSpectral; found " << collisionOperator_
                 << exit(FatalIOError);
         }
@@ -1201,18 +1200,7 @@ protected:
 
         if (collisionOperator_ == "tcheremissine")
         {
-            const scalar pairCount = 0.5*xi_.size()*(scalar(xi_.size())+1);
-            const label maxPairCount =
-                tcheremissineDict.lookupOrDefault<label>("maxPairCount", 2000000);
-            if (pairCount > maxPairCount)
-            {
-                FatalIOErrorInFunction(properties)
-                    << "Direct pair quadrature needs " << pairCount
-                    << " stored pairs, exceeding tcheremissine.maxPairCount="
-                    << maxPairCount << ". Use fastSpectral for large grids."
-                    << exit(FatalIOError);
-            }
-            buildCollisionPairGroups();
+            initialiseTcheremissineLattice();
         }
         else if (collisionOperator_ == "fastSpectral")
         {
